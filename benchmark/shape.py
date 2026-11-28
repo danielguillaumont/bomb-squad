@@ -1,10 +1,11 @@
-"""How an npm package's JavaScript is written, as counts, for finding why a static rule
-missed what detonation saw. The code is parsed, never run. Only counts, rule IDs and
+"""How a package's code is written, as counts, for finding why a static rule missed what
+detonation saw. The code is parsed, never run. Only counts, rule IDs and
 program base names are kept: no code, strings, paths or commands, which are sample content.
 """
 
 from __future__ import annotations
 
+import ast
 import json
 import re
 from collections import Counter
@@ -104,6 +105,110 @@ def _count_file(text: str, name: str, counts: Counter[str]) -> None:
                                                                    "node:child_process")
             counts[f"{group}_calls_{'traced' if traced else 'not_traced'}"] += 1
     counts["obfuscator_names"] += len(obfuscated)
+
+
+NETWORK_CALLS = ("urllib.request.", "urllib3.", "requests.", "httpx.", "aiohttp.",
+                 "http.client.", "socket.", "ftplib.", "smtplib.", "telnetlib.")
+PROCESS_CALLS = ("subprocess.", "os.system", "os.popen", "os.exec", "os.spawn",
+                 "pty.spawn", "commands.")
+CODE_CALLS = ("exec", "eval", "compile", "builtins.exec", "builtins.eval")
+
+
+def _kind(name: str | None) -> str | None:
+    if not name:
+        return None
+    if name.startswith(NETWORK_CALLS):
+        return "network"
+    if name.startswith(PROCESS_CALLS):
+        return "process"
+    if name in CODE_CALLS:
+        return "code"
+    return None
+
+
+def _dotted(node: ast.AST, names: dict[str, str]) -> str | None:
+    parts = []
+    while isinstance(node, ast.Attribute):
+        parts.append(node.attr)
+        node = node.value
+    if not isinstance(node, ast.Name):
+        return None
+    parts.append(names.get(node.id, node.id))
+    return ".".join(reversed(parts))
+
+
+def _calls(body: list[ast.AST], names: dict[str, str]) -> list[str | None]:
+    """Dotted names of the calls in this code, not entering function or class bodies."""
+    out = []
+    pending = list(body)
+    while pending:
+        node = pending.pop()
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+            continue
+        if isinstance(node, ast.Call):
+            out.append(_dotted(node.func, names))
+        pending.extend(ast.iter_child_nodes(node))
+    return out
+
+
+def _python_file(text: str, counts: Counter[str], is_setup: bool) -> None:
+    try:
+        tree = ast.parse(text)
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
+        counts["files_not_parsed"] += 1
+        return
+    names: dict[str, str] = {}  # local name -> module or module.member
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                names[alias.asname or alias.name.split(".")[0]] = (
+                    alias.name if alias.asname else alias.name.split(".")[0])
+        elif isinstance(node, ast.ImportFrom) and node.module and not node.level:
+            for alias in node.names:
+                names[alias.asname or alias.name] = f"{node.module}.{alias.name}"
+    functions = {node.name: node for node in ast.walk(tree)
+                 if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))}
+    where = "setup_py" if is_setup else "module_level"
+    for name in _calls(list(getattr(tree, "body", [])), names):
+        kind = _kind(name)
+        if kind:
+            counts[f"{where}_{kind}_calls"] += 1
+        if name in functions:
+            counts[f"{where}_calls_to_own_functions"] += 1
+            for inner in _calls(list(functions[name].body), names):
+                kind = _kind(inner)
+                if kind:
+                    counts[f"{where}_{kind}_calls_one_function_down"] += 1
+    for function in functions.values():
+        for name in _calls(list(function.body), names):
+            kind = _kind(name)
+            if kind:
+                counts[f"{'setup_py_' if is_setup else ''}in_functions_{kind}_calls"] += 1
+
+
+def python_shape(root: Path) -> dict:
+    """Counts for a PyPI package: network, process and exec calls in setup.py, in other
+    files' module-level code, which runs on import, and inside functions."""
+    counts: Counter[str] = Counter()
+    for path in sorted(root.rglob("*.py")):
+        if not path.is_file():
+            continue
+        if counts["files"] >= MAX_FILES:
+            counts["files_skipped"] += 1
+            continue
+        try:
+            data = path.read_bytes()
+        except OSError:
+            continue
+        if len(data) > MAX_BYTES:
+            counts["files_skipped"] += 1
+            continue
+        counts["files"] += 1
+        is_setup = path.name == "setup.py" and path.parent == root
+        counts["setup_py"] += is_setup
+        counts["init_files"] += path.name == "__init__.py"
+        _python_file(data.decode("utf-8", "replace"), counts, is_setup)
+    return {"counts": {k: v for k, v in sorted(counts.items()) if v}}
 
 
 def shape(root: Path) -> dict:
