@@ -587,3 +587,46 @@ def test_hook_that_runs_another_script(tmp_path):
     assert [t.rsplit("/", 1)[-1] for t in entry.targets] == ["setup.js"]
     assert ids_at(report, "setup.js") == {"BS-NET-003", "BS-CR-001"}
     assert ids_at(report, "server.js") == set()
+
+
+HIDDEN_LOADS = {
+    "concat.js": "require('child' + '_process').execSync('hostname');\n",
+    "constant.js": "const m = 'child_' + 'process';\nrequire(m).execSync('whoami');\n",
+    "main_module.js": "process.mainModule.require('child_process').execSync('hostname');\n",
+    "module_require.js": "module.require('child_process').exec('id');\n",
+    "base64.js": ("require(Buffer.from('Y2hpbGRfcHJvY2Vzcw==', 'base64').toString())"
+                  ".execSync('hostname');\n"),
+    "join.js": "require(['child', 'process'].join('_')).execSync('hostname');\n",
+    "binding.js": "process.binding('spawn_sync').spawn({ file: 'hostname' });\n",
+    "create_require.js": ("const { createRequire } = require('module');\n"
+                          "createRequire(__filename)('child_process').execSync('ls');\n"),
+    "eval.js": "eval(\"require('child_process').execSync('hostname')\");\n",
+}
+
+
+def test_process_modules_loaded_in_hidden_ways_are_found(tmp_path):
+    names = sorted(HIDDEN_LOADS)
+    root = build(tmp_path, {
+        **HIDDEN_LOADS,
+        "package.json": package({"postinstall": " && ".join(f"node {n}" for n in names)}),
+    })
+    report = scan([root])
+    for name in names:
+        assert "BS-PRC-001" in ids_at(report, name), name
+    [evaluated] = [f for f in report.findings if f.path.endswith("eval.js")
+                   and f.rule.id == "BS-PRC-001"]
+    assert "in the code passed to eval" in evaluated.via
+
+
+def test_names_that_are_not_fixed_or_not_process_modules_stay_quiet(tmp_path):
+    root = build(tmp_path, {
+        "package.json": package({"postinstall": "node install.js"}),
+        "install.js": (
+            "let m = 'child_process';\nm = process.argv[2];\nrequire(m);\n"
+            "const path = require('pa' + 'th');\n"
+            "eval('1 + 1');\n"
+            "require(process.env.PLUGIN);\n"
+        ),
+    })
+    report = scan([root])
+    assert "BS-PRC-001" not in ids_at(report, "install.js")
