@@ -258,6 +258,18 @@ The whole job, both static tools and all 795 detonations, two at a time, took 1 
   - The VM had no PowerShell, so Bomb Squad noted the PyPI samples' embedded PowerShell instead of analysing it, and PyPI static recall fell. The VM now installs a pinned PowerShell 7, and the benchmark refuses to run without PowerShell and records its version.
   - 27 scoped npm samples were rejected before detonation, because the dataset writes `@scope/name` as `@scope@name`. They are now detonated under their registry name.
 
+### Second run, with what the gaps did
+
+Run [46178152143](https://github.com/danielguillaumont/bomb-squad/actions/runs/46178152143) (started 2026-11-28T18:52:38Z) detonated the same 795 packages from `main` at `f1be2a2`, on a new disposable Azure VM. Its rows also keep the base names of the programs package code started and the call and port of its connections. They keep no commands, addresses or DNS names.
+
+- **Same results:** every detonation figure in the recall table above came out the same. For npm: 11/200 flagged, 83/200 anything observed, 90/200 combined. For PyPI: 3/200, 58/200 with 5/195 false positives, and 131/200 with 20/195.
+- **Gaps:** no fake credential was sent with no static finding predicting it, against 5 samples in the first run, after BS-ENV-001 was widened ([pull request 54](https://github.com/danielguillaumont/bomb-squad/pull/54)). The other gaps have the same counts: programs started in 14 npm and 2 PyPI samples, network attempts in 6 and 15, a fake credential read in 1 npm sample.
+- **npm, programs started (14 samples):** `hostname` (10), `whoami` (6), `sh` (4), `base64` (2), and `awk`, `ls`, `node`, `printenv`, `sed` and `tr` (1 each). Each ran one install script. Bomb Squad reports network access (BS-NET-003) at review in the code that script runs in all 14, and puts 4 of them at high, but has no finding for starting a program (BS-PRC-001) in any. The code is read, and how it starts programs is missed. These are the rules to work on next.
+- **PyPI, network attempts (15 samples):** port 53 in 13, port 80 in 9, 443 in 4 and 4444 in 2. Bomb Squad has no finding at all for 11 of them. A Python detonation installs the package and then imports it once, and the rows count both together. So they do not say whether this ran on install, or only on import, which Bomb Squad does not report.
+- **npm, network attempts (6 samples):** port 443 in 5, 53 in 5 and 8089 in 1. **PyPI, programs started (2 samples):** `bash`, `dircolors` and `python`.
+- **Cost:** the job took 1 hour 20 minutes. Median seconds per package were 5.7 and 5.6 for npm malicious and benign, and 5.1 and 9.0 for PyPI.
+- **A failed start the same day:** the VM script's first attempt stopped right after asking Azure for the VM, because a warning from the Azure CLI was taken as an error. It deleted the group, and nothing was left. The script now stops only on a failed command ([pull request 57](https://github.com/danielguillaumont/bomb-squad/pull/57)).
+
 ## Development runs
 
 Before any figure was used, the first runs on a branch found faults in the harness and in Bomb Squad, fixed in [pull request 30](https://github.com/danielguillaumont/bomb-squad/pull/30):
@@ -286,16 +298,16 @@ It also showed that 52 of the 195 PyPI detonations installed nothing: pip could 
 
 ## Runs
 
-All five runs use `.github/workflows/benchmark.yml`, four from `main` and the malicious detonation run from the branch of pull request 50, with the same pins:
+All six runs use `.github/workflows/benchmark.yml`, five from `main` and the first malicious detonation run from the branch of pull request 50, with the same pins:
 - **GuardDog:** 3.2.0, with its dependencies as of 2026-11-20.
 - **Malicious:** DataDog/malicious-software-packages-dataset at commit `72c723be547033c558244520524b117c8d71663b` (2026-11-05), 200 per ecosystem.
 - **Benign:** `npm-high-impact` 1.13.0 and hugovk/top-pypi-packages at commit `29c0d4c38c28` (2026-11-01), from the top 1,000, 200 per ecosystem, releases as of 2026-11-05.
 - **Kept:** each run's artifact holds package names, versions, rule IDs, levels and timings, not sample content. The detonation runs also keep detonation categories and counts. For each update, the updates runs keep the counts of entry points, the rule IDs and the signal names. The workflow keeps each artifact for 90 days.
 
-| | Held-out sample | Development sample | Updates and detonation | Malicious detonation | OpenSSF reports |
-|---|---|---|---|---|---|
-| Run | 46075004726, started 2026-11-27T22:11:06Z | 46066816294, started 2026-11-27T20:55:11Z | 46090723283, started 2026-11-28T00:59:03Z | 46112205761, started 2026-11-28T05:27:59Z | 46172764843, started 2026-11-28T17:52:43Z |
-| Bomb Squad | 2.0.1 at `45620136314441e1fa5f89c57c1e281a3fb760f8` | 2.0.0.dev0 at `63c102626739ad14f0e009c4fadcf065333e363b` | 2.0.1 at `ea87b2b785c2eec97195653f52a47777302d7038` | 2.0.1 at `5850c70ee26eee28550f33b859f23a3bcf0ad4e5` | 2.0.1 at `af44245942a7216a5c158e8518aba3f0401cc5eb` |
-| Seed | 2027, leaving out the packages of seed 2026 at 200 and at 5 | 2026 | 2026 | 2026 | 2026 |
-| Cutoff | 2026-11-27, the commit's date | 2026-11-27, the commit's date | 2026-11-27, the commit's date | 2026-11-28, the commit's date | 2026-11-28, the commit's date |
-| Inputs | | | `version-pairs` on, `detonate` benign, 60 seconds each | `version-pairs` on, `detonate` all, 60 seconds each. The VM script installs PowerShell 7.6.10; the run records it as `/usr/bin/pwsh` | `version-pairs` on, `detonate` none, OpenSSF malicious-packages at `efc03f62e0d3b9bb0a9f1b4c76d24b7bab5ecd1b` |
+| | Held-out sample | Development sample | Updates and detonation | Malicious detonation | OpenSSF reports | Second malicious detonation |
+|---|---|---|---|---|---|---|
+| Run | 46075004726, started 2026-11-27T22:11:06Z | 46066816294, started 2026-11-27T20:55:11Z | 46090723283, started 2026-11-28T00:59:03Z | 46112205761, started 2026-11-28T05:27:59Z | 46172764843, started 2026-11-28T17:52:43Z | 46178152143, started 2026-11-28T18:52:38Z |
+| Bomb Squad | 2.0.1 at `45620136314441e1fa5f89c57c1e281a3fb760f8` | 2.0.0.dev0 at `63c102626739ad14f0e009c4fadcf065333e363b` | 2.0.1 at `ea87b2b785c2eec97195653f52a47777302d7038` | 2.0.1 at `5850c70ee26eee28550f33b859f23a3bcf0ad4e5` | 2.0.1 at `af44245942a7216a5c158e8518aba3f0401cc5eb` | 2.0.1 at `f1be2a28a79c09f07476fac39ec8087fb2ee1caf` |
+| Seed | 2027, leaving out the packages of seed 2026 at 200 and at 5 | 2026 | 2026 | 2026 | 2026 | 2026 |
+| Cutoff | 2026-11-27, the commit's date | 2026-11-27, the commit's date | 2026-11-27, the commit's date | 2026-11-28, the commit's date | 2026-11-28, the commit's date | 2026-11-28, the commit's date |
+| Inputs | | | `version-pairs` on, `detonate` benign, 60 seconds each | `version-pairs` on, `detonate` all, 60 seconds each. The VM script installs PowerShell 7.6.10; the run records it as `/usr/bin/pwsh` | `version-pairs` on, `detonate` none, OpenSSF malicious-packages at `efc03f62e0d3b9bb0a9f1b4c76d24b7bab5ecd1b` | `version-pairs` on, `detonate` all, 60 seconds each, OpenSSF reports as in the previous column. It records PowerShell 7.6.10 |
