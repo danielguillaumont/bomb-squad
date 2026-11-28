@@ -14,6 +14,7 @@ import codecs
 import json
 from pathlib import Path
 
+from bombsquad.code.javascript import analyze_javascript
 from bombsquad.model import Level
 from bombsquad.sarif import to_sarif
 from bombsquad.scan import scan
@@ -587,3 +588,58 @@ def test_hook_that_runs_another_script(tmp_path):
     assert [t.rsplit("/", 1)[-1] for t in entry.targets] == ["setup.js"]
     assert ids_at(report, "setup.js") == {"BS-NET-003", "BS-CR-001"}
     assert ids_at(report, "server.js") == set()
+
+
+HIDDEN_LOADS = {
+    "concat.js": "require('child' + '_process').execSync('hostname');\n",
+    "constant.js": "const m = 'child_' + 'process';\nrequire(m).execSync('whoami');\n",
+    "main_module.js": "process.mainModule.require('child_process').execSync('hostname');\n",
+    "module_require.js": "module.require('child_process').exec('id');\n",
+    "base64.js": ("require(Buffer.from('Y2hpbGRfcHJvY2Vzcw==', 'base64').toString())"
+                  ".execSync('hostname');\n"),
+    "join.js": "require(['child', 'process'].join('_')).execSync('hostname');\n",
+    "binding.js": "process.binding('spawn_sync').spawn({ file: 'hostname' });\n",
+    "create_require.js": ("const { createRequire } = require('module');\n"
+                          "createRequire(__filename)('child_process').execSync('ls');\n"),
+    "eval.js": "eval(\"require('child_process').execSync('hostname')\");\n",
+    "var.js": "var m = 'child_process';\nrequire(m).execSync('hostname');\n",
+    "object.js": "var cfg = { m: 'child_' + 'process' };\nrequire(cfg.m).exec('id');\n",
+    "object_index.js": "const cfg = { 'm': 'child_process' };\nrequire(cfg['m']).exec('id');\n",
+}
+
+
+def test_process_modules_loaded_in_hidden_ways_are_found(tmp_path):
+    names = sorted(HIDDEN_LOADS)
+    root = build(tmp_path, {
+        **HIDDEN_LOADS,
+        "package.json": package({"postinstall": " && ".join(f"node {n}" for n in names)}),
+    })
+    report = scan([root])
+    for name in names:
+        assert "BS-PRC-001" in ids_at(report, name), name
+    [evaluated] = [f for f in report.findings if f.path.endswith("eval.js")
+                   and f.rule.id == "BS-PRC-001"]
+    assert "in the code passed to eval" in evaluated.via
+
+
+def test_eval_of_decoded_code_is_reported_and_what_it_runs_too():
+    # Analysed in memory: antivirus quarantines this sample when it is written to disk.
+    source = rot("riny(ngbo('pzIkqJylMFtvL2ucoTEspUWiL2ImplVc'));\n")
+    found = {hit.rule_id for hit in analyze_javascript(source, "install.js").hits}
+    assert {"BS-EN-003", "BS-PRC-001"} <= found
+
+
+def test_names_that_are_not_fixed_or_not_process_modules_stay_quiet(tmp_path):
+    root = build(tmp_path, {
+        "package.json": package({"postinstall": "node install.js"}),
+        "install.js": (
+            "let m = 'child_process';\nm = process.argv[2];\nrequire(m);\n"
+            "const path = require('pa' + 'th');\n"
+            "eval('1 + 1');\n"
+            "require(process.env.PLUGIN);\n"
+            "var n = 'child_process';\nn += '';\nrequire(n);\n"
+            "const cfg = { m: 'child_process' };\ncfg.m = 'path';\nrequire(cfg.m);\n"
+        ),
+    })
+    report = scan([root])
+    assert "BS-PRC-001" not in ids_at(report, "install.js")

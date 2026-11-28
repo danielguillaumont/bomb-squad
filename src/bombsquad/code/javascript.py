@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import base64
+import binascii
 import re
 from dataclasses import dataclass, field
 from functools import cache
@@ -39,6 +41,17 @@ DECODERS = re.compile(r"atob\(|base64|fromcharcode|inflate|gunzip|decompress|['\
 # `{ ...process.env }`, `(process.env)`.
 VALUE_WRAPPERS = frozenset({"pair", "object", "array", "spread_element",
                             "parenthesized_expression"})
+# Ways to call require other than by its name: `module.require`, `process.mainModule.require`.
+REQUIRE_FUNCTIONS = frozenset({
+    "require", "module.require", "process.mainModule.require", "require.main.require",
+    "global.require", "globalThis.require", "module.constructor._load",
+    "module.constructor.require",
+})
+# Node's internal bindings that start processes without child_process.
+SPAWN_BINDINGS = frozenset({"spawn_sync", "process_wrap"})
+FOLD_DEPTH = 8
+FOLD_CHARS = 4096
+EVAL_DEPTH = 3  # code passed to eval as a fixed string is analysed this many levels deep
 TS_SUFFIXES = (".ts", ".mts", ".cts")
 TSX_SUFFIXES = (".tsx",)
 
@@ -108,7 +121,14 @@ class JsResult:
 
 
 class _Analysis:
-    def __init__(self, text: str, path: str) -> None:
+    def __init__(self, text: str, path: str, depth: int = 0) -> None:
+        self.depth = depth
+        # Variables given a string built only from literals, and objects whose properties
+        # are: `const m = 'child_' + 'process'`, `var cfg = { m: 'child_process' }`. A var or
+        # let assigned again anywhere in the file is left out.
+        self.constants: dict[str, str] = {}
+        self.objects: dict[str, dict[str, str]] = {}
+        self.reassigned: set[str] = set()
         self.text = text
         self.positions = Positions(text)
         self.tree = _parser(_kind_for(path)).parse(text.encode("utf-8"))
@@ -145,9 +165,28 @@ class _Analysis:
             self.hit("BS-PRC-001", node, [f"loads the {module} module"])
 
     def bind(self, declarator) -> None:
-        """Record `const x = require('m')` and `const {a} = require('m')`."""
+        """Record `const x = require('m')` and `const {a} = require('m')`, and a `const`
+        given a string built only from literals."""
         value = declarator.child_by_field_name("value")
         name = declarator.child_by_field_name("name")
+        kind = declarator.parent.child(0) if declarator.parent is not None else None
+        if name is not None and name.type == "identifier" and kind is not None and (
+                _text(kind) in ("const", "let", "var")):
+            folded = self.fold(value)
+            if folded is not None:
+                self.constants[_text(name)] = folded
+            elif value is not None and value.type == "object":
+                fields = {}
+                for pair in value.named_children:
+                    key = pair.child_by_field_name("key") if pair.type == "pair" else None
+                    if key is None:
+                        continue
+                    key_text = _string_value(key) if key.type == "string" else _text(key)
+                    folded_value = self.fold(pair.child_by_field_name("value"))
+                    if key_text is not None and folded_value is not None:
+                        fields[key_text] = folded_value
+                if fields:
+                    self.objects[_text(name)] = fields
         module = self.required_module(value)
         if module is None or name is None:
             return
@@ -161,15 +200,98 @@ class _Analysis:
                         "identifier", "shorthand_property_identifier_pattern"):
                     self.aliases[_text(local)] = f"{module}.{_text(key)}"
 
+    def fold(self, node, depth: int = 0) -> str | None:
+        """The string an expression always has, when it is built only from literals: joined
+        with `+` or `[...].join()`, from `String.fromCharCode`, a `const` holding one, or
+        decoded from base64 or hex by `Buffer.from(...).toString()` or `atob`. Nothing is
+        run."""
+        if node is None or depth > FOLD_DEPTH:
+            return None
+        value = _string_value(node)
+        if value is not None:
+            return value
+        kind = node.type
+        if kind == "parenthesized_expression" and node.named_children:
+            return self.fold(node.named_children[0], depth + 1)
+        if kind == "identifier":
+            name = _text(node)
+            return None if name in self.reassigned else self.constants.get(name)
+        if kind in ("member_expression", "subscript_expression"):
+            obj = node.child_by_field_name("object")
+            key = (node.child_by_field_name("property") if kind == "member_expression"
+                   else node.child_by_field_name("index"))
+            if obj is None or key is None or obj.type != "identifier" or (
+                    _text(obj) in self.reassigned):
+                return None
+            key_text = _text(key) if kind == "member_expression" else self.fold(key, depth + 1)
+            return self.objects.get(_text(obj), {}).get(key_text) if key_text else None
+        if kind == "binary_expression":
+            operator = node.child_by_field_name("operator")
+            if operator is None or _text(operator) != "+":
+                return None
+            left = self.fold(node.child_by_field_name("left"), depth + 1)
+            right = self.fold(node.child_by_field_name("right"), depth + 1)
+            if left is not None and right is not None and len(left) + len(right) <= FOLD_CHARS:
+                return left + right
+            return None
+        if kind != "call_expression":
+            return None
+        function = node.child_by_field_name("function")
+        args = node.child_by_field_name("arguments")
+        values = args.named_children if args is not None else []
+        if function is None:
+            return None
+        name = re.sub(r"\s+", "", _text(function))
+        if name == "String.fromCharCode" and values and all(v.type == "number" for v in values):
+            try:
+                return "".join(chr(int(_text(v), 0)) for v in values)[:FOLD_CHARS]
+            except ValueError:
+                return None
+        if name == "atob" and len(values) == 1:
+            return _decode(self.fold(values[0], depth + 1), "base64")
+        if function.type != "member_expression":
+            return None
+        obj = function.child_by_field_name("object")
+        prop = function.child_by_field_name("property")
+        method = _text(prop) if prop is not None else ""
+        if method == "join" and obj is not None and obj.type == "array":
+            sep = self.fold(values[0], depth + 1) if values else ","
+            parts = [self.fold(v, depth + 1) for v in obj.named_children]
+            if sep is not None and all(part is not None for part in parts):
+                return sep.join(parts)[:FOLD_CHARS]  # type: ignore[arg-type]
+            return None
+        if method == "toString" and obj is not None and obj.type == "call_expression":
+            inner = obj.child_by_field_name("function")
+            inner_args = obj.child_by_field_name("arguments")
+            inner_values = inner_args.named_children if inner_args is not None else []
+            if inner is not None and inner_values and (
+                    re.sub(r"\s+", "", _text(inner)) == "Buffer.from"):
+                encoding = (self.fold(inner_values[1], depth + 1) if len(inner_values) > 1
+                            else "utf8")
+                return _decode(self.fold(inner_values[0], depth + 1), encoding)
+        return None
+
+    def is_require(self, function) -> bool:
+        """require itself, another route to it, or the function `createRequire` returns."""
+        if function is None:
+            return False
+        if re.sub(r"\s+", "", _text(function)) in REQUIRE_FUNCTIONS:
+            return True
+        if function.type == "call_expression":
+            maker = function.child_by_field_name("function")
+            return maker is not None and self.resolve(maker) in (
+                "module.createRequire", "module.createRequireFromPath")
+        return False
+
     def required_module(self, node) -> str | None:
         if node is None or node.type != "call_expression":
             return None
         function = node.child_by_field_name("function")
         args = node.child_by_field_name("arguments")
-        if function is None or _text(function) != "require" or args is None:
+        if not self.is_require(function) or args is None:
             return None
         first = args.named_children[0] if args.named_children else None
-        raw = _string_value(first)
+        raw = self.fold(first)
         return _module_name(raw) if raw and not raw.startswith(".") else None
 
     def resolve(self, node) -> str:
@@ -196,15 +318,19 @@ class _Analysis:
         name = self.resolve(function)
         self.note_sink_call(node, name, args)
         first = args.named_children[0] if args is not None and args.named_children else None
-        if _text(function) == "require" and first is not None:
-            raw = _string_value(first)
+        if self.is_require(function) and first is not None:
+            raw = self.fold(first)
             if raw:
                 self.module_used(raw, node)
             return
         if function.type == "import" and first is not None:
-            raw = _string_value(first)
+            raw = self.fold(first)
             if raw:
                 self.module_used(raw, node)
+            return
+        if name in ("process.binding", "process._linkedBinding") and (
+                self.fold(first) in SPAWN_BINDINGS):
+            self.hit("BS-PRC-001", node, [f"loads Node's internal {self.fold(first)} binding"])
             return
         if name in NETWORK_GLOBALS or name == "navigator.sendBeacon":
             self.hit("BS-NET-003", node, [f"calls {name}"])
@@ -239,8 +365,11 @@ class _Analysis:
         return command_line(words) if words else None
 
     def dynamic(self, node, first, name: str) -> None:
-        if first is not None and _string_value(first) is not None and name == "eval":
-            return  # eval of a fixed string literal
+        code = self.fold(first) if first is not None else None
+        if code is not None:
+            self.embedded(node, code, name)
+        if _string_value(first) is not None and name == "eval":
+            return  # eval of a string literal: what it runs is analysed above
         argument_text = _text(node.child_by_field_name("arguments") or node)
         if DECODERS.search(argument_text):
             self.hit("BS-EN-003", node, [f"{name} runs decoded data"])
@@ -259,6 +388,17 @@ class _Analysis:
         elif name == "Function" or name in ("vm.Script",) or name.endswith(".Script") and (
                 name.split(".")[0] in VM_MODULES):
             self.dynamic(node, first, name)
+
+    def embedded(self, node, code: str, name: str) -> None:
+        """Analyse code passed to eval, Function or vm as a fixed string, and report what it
+        does at the call."""
+        if self.depth >= EVAL_DEPTH:
+            return
+        inner = _Analysis(code, "embedded.js", self.depth + 1).run()
+        for found in inner.hits:
+            self.hit(found.rule_id, node, [f"in the code passed to {name}", *found.via],
+                     found.evidence)
+        self.result.snippets.extend(inner.snippets)
 
     def environment(self, node) -> None:
         """process.env used as a whole and serialised, rather than read one key at a time."""
@@ -336,6 +476,15 @@ class _Analysis:
         for node in nodes:  # aliases first, so calls before their binding still resolve
             if node.type == "variable_declarator":
                 self.bind(node)
+            elif node.type in ("assignment_expression", "augmented_assignment_expression",
+                               "update_expression"):
+                target = (node.child_by_field_name("left") if node.type != "update_expression"
+                          else node.child_by_field_name("argument"))
+                while target is not None and target.type in ("member_expression",
+                                                              "subscript_expression"):
+                    target = target.child_by_field_name("object")
+                if target is not None and target.type == "identifier":
+                    self.reassigned.add(_text(target))
             elif node.type == "import_statement":
                 source = node.child_by_field_name("source")
                 raw = _string_value(source)
@@ -364,6 +513,24 @@ class _Analysis:
                          [f"{held[0]} holds process.env, and is {self.sink(name)}"])
         self.result.hits.extend(packed_code(self.text, self.positions))
         return self.result
+
+
+def _decode(text: str | None, encoding: str | None) -> str | None:
+    if text is None or encoding is None:
+        return None
+    encoding = encoding.lower().replace("-", "")
+    try:
+        if encoding == "base64":
+            data = base64.b64decode(text + "=" * (-len(text) % 4))
+        elif encoding == "hex":
+            data = bytes.fromhex(text)
+        elif encoding in ("utf8", "ascii", "latin1", "binary"):
+            return text
+        else:
+            return None
+    except (ValueError, binascii.Error):
+        return None
+    return data.decode("utf-8", "replace")[:FOLD_CHARS]
 
 
 def analyze_javascript(text: str, path: str) -> JsResult:
