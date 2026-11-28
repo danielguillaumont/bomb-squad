@@ -26,10 +26,11 @@ SYSTEM_PERSISTENCE = ("/etc/", "/var/spool/cron", "/usr/lib/systemd/", "/lib/sys
 
 # What each static rule predicts that a detonation could show.
 PREDICTS = {
-    "network": {"BS-NET-001", "BS-NET-002", "BS-NET-003", "BS-EX-001", "BS-GHA-006"},
+    "network": {"BS-NET-001", "BS-NET-002", "BS-NET-003", "BS-EX-001", "BS-GHA-006",
+                "BS-RC-001"},
     "credentials read": {"BS-CR-001", "BS-EX-001"},
     "credentials sent": {"BS-EX-001", "BS-GHA-006"},
-    "programs started": {"BS-PRC-001", "BS-NET-002"},
+    "programs started": {"BS-PRC-001", "BS-NET-002", "BS-RC-001"},
     "persistence": {"BS-TS-001"},
 }
 CATEGORIES = tuple(PREDICTS)

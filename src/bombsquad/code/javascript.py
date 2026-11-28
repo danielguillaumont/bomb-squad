@@ -45,12 +45,13 @@ VALUE_WRAPPERS = frozenset({"pair", "object", "array", "spread_element",
 REQUIRE_FUNCTIONS = frozenset({
     "require", "module.require", "process.mainModule.require", "require.main.require",
     "global.require", "globalThis.require", "module.constructor._load",
-    "module.constructor.require",
+    "module.constructor.require", "process.mainModule.constructor._load",
 })
 # Node's internal bindings that start processes without child_process.
 SPAWN_BINDINGS = frozenset({"spawn_sync", "process_wrap"})
 STRING_METHODS = frozenset({"replace", "replaceAll", "concat", "toLowerCase",
                             "toUpperCase", "trim"})
+GLOBAL_OBJECTS = frozenset({"global", "globalThis", "window", "self", "this"})
 IDENTIFIER = re.compile(r"[A-Za-z_$][\w$]*")
 FOLD_DEPTH = 8
 FOLD_CHARS = 4096
@@ -216,8 +217,7 @@ class _Analysis:
         if node.type == "variable_declarator":
             name = node.child_by_field_name("name")
             value = node.child_by_field_name("value")
-            if name is not None and name.type == "identifier" and value is not None and (
-                    re.sub(r"\s+", "", _text(value)) in REQUIRE_FUNCTIONS):
+            if name is not None and name.type == "identifier" and self.gives_require(value):
                 self.require_names.add(_text(name))
             return
         if node.type != "call_expression":
@@ -240,8 +240,7 @@ class _Analysis:
         for param, arg in zip(params_list, args.named_children, strict=False):
             if param.type == "required_parameter":
                 param = param.child_by_field_name("pattern")
-            if param is not None and param.type == "identifier" and (
-                    re.sub(r"\s+", "", _text(arg)) in REQUIRE_FUNCTIONS):
+            if param is not None and param.type == "identifier" and self.gives_require(arg):
                 self.require_names.add(_text(param))
 
     def fold(self, node, depth: int = 0) -> str | None:
@@ -382,12 +381,33 @@ class _Analysis:
                 return f"{self.dotted(obj)}.{_text(prop)}"
         return re.sub(r"\s+", "", _text(node))
 
+    def gives_require(self, node) -> bool:
+        """An expression whose value is require: `require`, `global.process.mainModule
+        .require`, or `Function('return require')()` with a body that folds to that."""
+        if node is None:
+            return False
+        if _without_globals(self.dotted(node)) in REQUIRE_FUNCTIONS:
+            return True
+        if node.type != "call_expression":
+            return False
+        made = node.child_by_field_name("function")
+        if made is None or made.type not in ("call_expression", "new_expression"):
+            return False
+        maker = made.child_by_field_name(
+            "function" if made.type == "call_expression" else "constructor")
+        args = made.child_by_field_name("arguments")
+        if maker is None or _text(maker) != "Function" or args is None or (
+                not args.named_children):
+            return False
+        body = self.fold(args.named_children[-1])
+        found = re.fullmatch(r"\s*return\s+([\w$.]+)\s*;?\s*", body or "")
+        return found is not None and _without_globals(found.group(1)) in REQUIRE_FUNCTIONS
+
     def is_require(self, function) -> bool:
         """require itself, another route to it, or the function `createRequire` returns."""
         if function is None:
             return False
-        text = self.dotted(function)
-        if text in REQUIRE_FUNCTIONS or text in self.require_names:
+        if self.gives_require(function) or self.dotted(function) in self.require_names:
             return True
         if function.type == "call_expression":
             maker = function.child_by_field_name("function")
@@ -632,6 +652,15 @@ class _Analysis:
                          [f"{held[0]} holds process.env, and is {self.sink(name)}"])
         self.result.hits.extend(packed_code(self.text, self.positions))
         return self.result
+
+
+def _without_globals(name: str) -> str:
+    """`global.process.mainModule.require` is `process.mainModule.require`."""
+    while True:
+        head, _, rest = name.partition(".")
+        if head not in GLOBAL_OBJECTS or not rest:
+            return name
+        name = rest
 
 
 def _number_key(text: str) -> str | None:

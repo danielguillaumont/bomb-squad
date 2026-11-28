@@ -26,6 +26,11 @@ INTERPRETERS = frozenset({"sh", "bash", "zsh", "dash", "ksh", "fish", "python", 
                           "powershell", "iex", "source", ".", "eval"})
 WRAPPERS = frozenset({"sudo", "doas", "env", "exec", "command", "nohup", "time", "nice"})
 DECODERS = frozenset({"base64", "base32", "xxd", "openssl", "gunzip", "zcat", "uudecode"})
+# Commands that print who and where the code runs, and the tools that can send it.
+IDENTITY_COMMANDS = frozenset({"hostname", "whoami", "id", "uname", "pwd", "ifconfig", "ip",
+                               "logname", "hostnamectl", "who", "users"})
+IDENTITY_VARIABLES = frozenset({"USER", "LOGNAME", "USERNAME", "HOSTNAME"})
+SENDERS = NETWORK_TOOLS | {"nslookup", "dig", "host", "ping"}
 
 
 @cache
@@ -75,6 +80,22 @@ def _name(command) -> str:
     return words[0].rsplit("/", 1)[-1].lower() if words else ""
 
 
+def _identifies(command) -> bool:
+    """A command that prints who or where the code runs. `uname` only with -a or -n:
+    `uname -m` and `uname -s` give the architecture and system, which installers use to
+    pick a download. `ip` only for addresses."""
+    words = _words(command)
+    name = words[0].rsplit("/", 1)[-1].lower() if words else ""
+    args = words[1:]
+    if name == "uname":
+        return any(a in ("--all", "--nodename") or (
+            a.startswith("-") and not a.startswith("--") and set(a[1:]) & {"a", "n"})
+            for a in args)
+    if name == "ip":
+        return bool(args) and args[0] in ("a", "addr", "address")
+    return name in IDENTITY_COMMANDS
+
+
 def _decodes(command) -> bool:
     words = [w.lower() for w in _words(command)]
     if not words:
@@ -103,6 +124,7 @@ class _Analysis:
         self.tree = _parser().parse(text.encode("utf-8"))
         self.result = ShellResult()
         self.consumed: set[int] = set()
+        self.identity_holders: set[str] = set()  # variables given $(hostname) and similar
 
     def region(self, node):
         return self.positions.region_utf8(node.start_point[0] + 1, node.start_point[1],
@@ -113,6 +135,52 @@ class _Analysis:
 
     def commands_in(self, node) -> list:
         return [n for n in _walk(node) if n.type == "command"]
+
+    def identity_in(self, node) -> str | None:
+        """What identifies the machine or user in this part of a command: a command such as
+        hostname run inside $( ) or backticks, or a variable holding one or naming one."""
+        for inner in _walk(node):
+            if inner.type == "command_substitution":
+                for command in self.commands_in(inner):
+                    if _identifies(command):
+                        return f"the output of {_name(command)}"
+            elif inner.type in ("simple_expansion", "expansion"):
+                variable = re.sub(r"[^A-Za-z0-9_]", "", _text(inner))
+                if variable in IDENTITY_VARIABLES or variable in self.identity_holders:
+                    return f"${variable}"
+        return None
+
+    def sender(self, command) -> str | None:
+        """The network tool a command runs, directly or through xargs."""
+        words = _words(command)
+        name = words[0].rsplit("/", 1)[-1].lower() if words else ""
+        if name == "xargs":
+            rest = words[1:]
+            while rest and rest[0].startswith("-"):
+                takes_value = rest[0] in ("-I", "-i", "-n", "-L", "-P", "-d", "-E", "-s")
+                rest = rest[2:] if takes_value else rest[1:]
+            name = rest[0].rsplit("/", 1)[-1].lower() if rest else ""
+        return name if name in SENDERS else None
+
+    def identity_sent(self, node) -> None:
+        """BS-RC-001: a network tool given the machine's or user's identity, in its arguments
+        or through a pipe."""
+        if node.type == "command":
+            tool = self.sender(node)
+            what = self.identity_in(node) if tool else None
+            if tool and what:
+                self.hit("BS-RC-001", node, [f"{tool} is given {what}"])
+            return
+        commands = [c for c in node.named_children if c.type == "command"]
+        for j, command in enumerate(commands):
+            tool = self.sender(command)
+            if tool is None:
+                continue
+            for earlier in commands[:j]:
+                if _identifies(earlier):
+                    self.hit("BS-RC-001", node,
+                             [f"the output of {_name(earlier)} is piped into {tool}"])
+                    return
 
     def pipeline(self, node) -> None:
         commands = [c for c in node.named_children if c.type == "command"]
@@ -191,8 +259,17 @@ class _Analysis:
             self.result.notes.append("The script has syntax errors; rules ran on what parsed.")
         nodes = list(_walk(root))
         for node in nodes:
+            if node.type == "variable_assignment":
+                name = node.child_by_field_name("name")
+                value = node.child_by_field_name("value")
+                if name is not None and value is not None and (
+                        self.identity_in(value) is not None):
+                    self.identity_holders.add(_text(name))
+        for node in nodes:
             if node.type == "pipeline":
                 self.pipeline(node)
+            if node.type in ("pipeline", "command"):
+                self.identity_sent(node)
         for node in nodes:
             if node.type == "command":
                 self.command(node)
