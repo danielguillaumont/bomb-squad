@@ -20,6 +20,10 @@ class CodeHit:
     via: list[str] = field(default_factory=list)
     limitations: list[str] = field(default_factory=list)
     level: Level | None = None
+    # Whether this is in code that runs when the file is loaded (imported or required):
+    # top-level code and the functions it calls, not other function bodies. None when the
+    # analyzer does not say.
+    load_time: bool | None = None
 
 
 @dataclass(frozen=True)

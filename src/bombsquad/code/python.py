@@ -34,6 +34,13 @@ SHELL_CALLS = frozenset({"os.system", "os.popen", "subprocess.getoutput",
 # Calls whose positional arguments are the program and its arguments.
 ARGV_CALLS = frozenset({"asyncio.create_subprocess_exec"})
 EXECL_CALLS = frozenset({"os.execl", "os.execlp", "os.execle", "os.execlpe"})
+# Functions of network modules that do not connect anywhere.
+NOT_NETWORK = frozenset({"socket.gethostname", "socket.inet_aton", "socket.inet_ntoa",
+                         "socket.htons", "socket.ntohs", "socket.htonl", "socket.ntohl",
+                         "ssl.create_default_context", "socket.setdefaulttimeout",
+                         "socket.getdefaulttimeout"})
+MAIN_GUARD = ast.Pass()  # stands for code under `if __name__ == "__main__":`
+LOAD_DEPTH = 4
 ENV_SERIALIZERS = frozenset({"json.dumps", "str", "repr", "print", "pprint.pprint",
                              "pprint.pformat", "urllib.parse.urlencode", "pickle.dumps"})
 
@@ -49,6 +56,10 @@ class PyResult:
     # exec of a file the code opens by a path written in it, relative to the file's
     # folder, with the BS-DE-006 hit to report if that file is not in the scan.
     exec_files: list[tuple[str, CodeHit]] = field(default_factory=list)
+    # BS-NET-003 at each call of a network module's function that runs when the file is
+    # imported. `hits` reports network access at the import instead, which says nothing
+    # about when it is used.
+    load_network_calls: list[CodeHit] = field(default_factory=list)
 
 
 class _Analysis(ast.NodeVisitor):
@@ -62,6 +73,12 @@ class _Analysis(ast.NodeVisitor):
         self.paths: dict[str, str] = {}  # variable -> path; "" is the file's own folder
         self.opened: dict[str, str] = {}  # file object variable -> path
         self.env_holders: set[str] = set()  # variables holding os.environ, whole or in a value
+        # The function each hit and call is in (None at module level, MAIN_GUARD under
+        # `if __name__ == "__main__":`), to work out which run on import.
+        self.context: list[ast.AST | None] = [None]
+        self.placed: list[tuple[CodeHit, ast.AST | None]] = []
+        self.calls: list[tuple[ast.Call, ast.AST | None]] = []
+        self.network_calls: list[tuple[CodeHit, ast.AST | None]] = []
 
     def region(self, node: ast.AST):
         end_line = getattr(node, "end_lineno", None) or node.lineno
@@ -76,7 +93,67 @@ class _Analysis(ast.NodeVisitor):
         source = ast.get_source_segment(self.text, node) or ""
         found = CodeHit(rule_id, self.region(node), clip(source), list(via))
         self.result.hits.append(found)
+        self.placed.append((found, self.context[-1]))
         return found
+
+    # When code runs ----------------------------------------------------------------------
+
+    def visit_FunctionDef(self, node: ast.AST) -> None:
+        self.context.append(node)
+        self.generic_visit(node)
+        self.context.pop()
+
+    visit_AsyncFunctionDef = visit_FunctionDef
+    visit_Lambda = visit_FunctionDef
+
+    def visit_If(self, node: ast.If) -> None:
+        test = node.test
+        guard = (isinstance(test, ast.Compare) and isinstance(test.left, ast.Name)
+                 and test.left.id == "__name__" and len(test.comparators) == 1
+                 and isinstance(test.comparators[0], ast.Constant)
+                 and test.comparators[0].value == "__main__")
+        if not guard:
+            self.generic_visit(node)
+            return
+        self.visit(node.test)
+        self.context.append(MAIN_GUARD)
+        for statement in node.body:
+            self.visit(statement)
+        self.context.pop()
+        for statement in node.orelse:
+            self.visit(statement)
+
+    def run_on_import(self, tree: ast.AST) -> set[int]:
+        """The functions that run when the file is imported: those its module-level code
+        calls by name, passes by name or as a lambda to a call (`atexit.register(f)`,
+        `Thread(target=f)`), and so on from those, a few levels deep."""
+        named: dict[str, list[ast.AST]] = {}
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                named.setdefault(node.name, []).append(node)
+        running: set[int] = set()
+        for _ in range(LOAD_DEPTH):
+            added = False
+            for call, where in self.calls:
+                if not (where is None or id(where) in running):
+                    continue
+                for value in (call.func, *call.args, *(k.value for k in call.keywords)):
+                    found = named.get(value.id, []) if isinstance(value, ast.Name) else (
+                        [value] if isinstance(value, ast.Lambda) else [])
+                    for function in found:
+                        if id(function) not in running:
+                            running.add(id(function))
+                            added = True
+            if not added:
+                break
+        return running
+
+    def mark_load_time(self, tree: ast.AST) -> None:
+        running = self.run_on_import(tree)
+        for found, where in [*self.placed, *self.network_calls]:
+            found.load_time = where is None or (where is not MAIN_GUARD and id(where) in running)
+        self.result.load_network_calls = [
+            found for found, _ in self.network_calls if found.load_time]
 
     # Paths -------------------------------------------------------------------------------
 
@@ -243,6 +320,11 @@ class _Analysis(ast.NodeVisitor):
     def visit_Call(self, node: ast.Call) -> None:
         name = self.dotted(node.func) or ""
         first = node.args[0] if node.args else None
+        self.calls.append((node, self.context[-1]))
+        if self.sends(name) and name not in NOT_NETWORK:
+            source = ast.get_source_segment(self.text, node) or ""
+            self.network_calls.append((CodeHit("BS-NET-003", self.region(node), clip(source),
+                                               [f"calls {name}"]), self.context[-1]))
         if name.startswith(PROCESS_CALLS):
             self.hit("BS-PRC-001", node, [f"calls {name}"])
             command = self.command(name, node)
@@ -324,6 +406,7 @@ class _Analysis(ast.NodeVisitor):
         try:
             self.prepare(tree)
             self.visit(tree)
+            self.mark_load_time(tree)
         except RecursionError:
             self.result.notes.append("The code is nested too deeply to analyse fully; "
                                      "rules ran on the outer levels only.")
