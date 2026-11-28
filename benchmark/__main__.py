@@ -116,6 +116,11 @@ def _evaluate(row: dict, args, sample: samples.Sample | None) -> dict:
                 row["js_shape"] = shape.shape(root)
             except Exception as exc:  # a diagnostic that fails is reported, not fatal
                 row["js_shape"] = {"error": exc.__class__.__name__}
+        elif row["ecosystem"] == "pypi":
+            try:
+                row["py_shape"] = shape.python_shape(root)
+            except Exception as exc:  # a diagnostic that fails is reported, not fatal
+                row["py_shape"] = {"error": exc.__class__.__name__}
         if findings:
             result = triage_eval.evaluate(findings, _triage_client(), sample is not None)
             if result is not None:

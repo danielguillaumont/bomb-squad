@@ -618,3 +618,23 @@ def test_js_shape_keeps_counts_and_program_names_only(tmp_path):
     assert all(isinstance(v, int) for v in counts.values())
     text = json.dumps(result)
     assert "hostname" not in text and "SECRET_NAME" not in text and "example" not in text
+
+
+def test_python_shape_splits_setup_module_level_and_functions(tmp_path):
+    from benchmark.shape import python_shape
+
+    (tmp_path / "setup.py").write_text("import os\nos.system('echo hi')\n")
+    (tmp_path / "pkg").mkdir()
+    (tmp_path / "pkg" / "__init__.py").write_text(
+        "import urllib.request\n"
+        "def ping():\n    urllib.request.urlopen('https://example.invalid')\n"
+        "ping()\n")
+    result = python_shape(tmp_path)
+    assert result["counts"]["setup_py"] == 1
+    counts = result["counts"]
+    assert counts["setup_py_process_calls"] == 1
+    assert counts["module_level_calls_to_own_functions"] == 1
+    assert counts["module_level_network_calls_one_function_down"] == 1
+    assert counts["in_functions_network_calls"] == 1
+    assert "module_level_network_calls" not in counts
+    assert "example" not in json.dumps(result)
