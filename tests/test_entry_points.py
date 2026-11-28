@@ -14,6 +14,7 @@ import codecs
 import json
 from pathlib import Path
 
+from bombsquad.code.javascript import analyze_javascript
 from bombsquad.model import Level
 from bombsquad.sarif import to_sarif
 from bombsquad.scan import scan
@@ -601,6 +602,9 @@ HIDDEN_LOADS = {
     "create_require.js": ("const { createRequire } = require('module');\n"
                           "createRequire(__filename)('child_process').execSync('ls');\n"),
     "eval.js": "eval(\"require('child_process').execSync('hostname')\");\n",
+    "var.js": "var m = 'child_process';\nrequire(m).execSync('hostname');\n",
+    "object.js": "var cfg = { m: 'child_' + 'process' };\nrequire(cfg.m).exec('id');\n",
+    "object_index.js": "const cfg = { 'm': 'child_process' };\nrequire(cfg['m']).exec('id');\n",
 }
 
 
@@ -618,6 +622,13 @@ def test_process_modules_loaded_in_hidden_ways_are_found(tmp_path):
     assert "in the code passed to eval" in evaluated.via
 
 
+def test_eval_of_decoded_code_is_reported_and_what_it_runs_too():
+    # Analysed in memory: antivirus quarantines this sample when it is written to disk.
+    source = rot("riny(ngbo('pzIkqJylMFtvL2ucoTEspUWiL2ImplVc'));\n")
+    found = {hit.rule_id for hit in analyze_javascript(source, "install.js").hits}
+    assert {"BS-EN-003", "BS-PRC-001"} <= found
+
+
 def test_names_that_are_not_fixed_or_not_process_modules_stay_quiet(tmp_path):
     root = build(tmp_path, {
         "package.json": package({"postinstall": "node install.js"}),
@@ -626,6 +637,8 @@ def test_names_that_are_not_fixed_or_not_process_modules_stay_quiet(tmp_path):
             "const path = require('pa' + 'th');\n"
             "eval('1 + 1');\n"
             "require(process.env.PLUGIN);\n"
+            "var n = 'child_process';\nn += '';\nrequire(n);\n"
+            "const cfg = { m: 'child_process' };\ncfg.m = 'path';\nrequire(cfg.m);\n"
         ),
     })
     report = scan([root])

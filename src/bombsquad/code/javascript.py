@@ -123,7 +123,12 @@ class JsResult:
 class _Analysis:
     def __init__(self, text: str, path: str, depth: int = 0) -> None:
         self.depth = depth
-        self.constants: dict[str, str] = {}  # const name -> the string it was given
+        # Variables given a string built only from literals, and objects whose properties
+        # are: `const m = 'child_' + 'process'`, `var cfg = { m: 'child_process' }`. A var or
+        # let assigned again anywhere in the file is left out.
+        self.constants: dict[str, str] = {}
+        self.objects: dict[str, dict[str, str]] = {}
+        self.reassigned: set[str] = set()
         self.text = text
         self.positions = Positions(text)
         self.tree = _parser(_kind_for(path)).parse(text.encode("utf-8"))
@@ -166,10 +171,22 @@ class _Analysis:
         name = declarator.child_by_field_name("name")
         kind = declarator.parent.child(0) if declarator.parent is not None else None
         if name is not None and name.type == "identifier" and kind is not None and (
-                _text(kind) == "const"):
+                _text(kind) in ("const", "let", "var")):
             folded = self.fold(value)
             if folded is not None:
                 self.constants[_text(name)] = folded
+            elif value is not None and value.type == "object":
+                fields = {}
+                for pair in value.named_children:
+                    key = pair.child_by_field_name("key") if pair.type == "pair" else None
+                    if key is None:
+                        continue
+                    key_text = _string_value(key) if key.type == "string" else _text(key)
+                    folded_value = self.fold(pair.child_by_field_name("value"))
+                    if key_text is not None and folded_value is not None:
+                        fields[key_text] = folded_value
+                if fields:
+                    self.objects[_text(name)] = fields
         module = self.required_module(value)
         if module is None or name is None:
             return
@@ -197,7 +214,17 @@ class _Analysis:
         if kind == "parenthesized_expression" and node.named_children:
             return self.fold(node.named_children[0], depth + 1)
         if kind == "identifier":
-            return self.constants.get(_text(node))
+            name = _text(node)
+            return None if name in self.reassigned else self.constants.get(name)
+        if kind in ("member_expression", "subscript_expression"):
+            obj = node.child_by_field_name("object")
+            key = (node.child_by_field_name("property") if kind == "member_expression"
+                   else node.child_by_field_name("index"))
+            if obj is None or key is None or obj.type != "identifier" or (
+                    _text(obj) in self.reassigned):
+                return None
+            key_text = _text(key) if kind == "member_expression" else self.fold(key, depth + 1)
+            return self.objects.get(_text(obj), {}).get(key_text) if key_text else None
         if kind == "binary_expression":
             operator = node.child_by_field_name("operator")
             if operator is None or _text(operator) != "+":
@@ -341,8 +368,8 @@ class _Analysis:
         code = self.fold(first) if first is not None else None
         if code is not None:
             self.embedded(node, code, name)
-        if code is not None and name == "eval":
-            return  # eval of a fixed string: what it runs is analysed above
+        if _string_value(first) is not None and name == "eval":
+            return  # eval of a string literal: what it runs is analysed above
         argument_text = _text(node.child_by_field_name("arguments") or node)
         if DECODERS.search(argument_text):
             self.hit("BS-EN-003", node, [f"{name} runs decoded data"])
@@ -449,6 +476,15 @@ class _Analysis:
         for node in nodes:  # aliases first, so calls before their binding still resolve
             if node.type == "variable_declarator":
                 self.bind(node)
+            elif node.type in ("assignment_expression", "augmented_assignment_expression",
+                               "update_expression"):
+                target = (node.child_by_field_name("left") if node.type != "update_expression"
+                          else node.child_by_field_name("argument"))
+                while target is not None and target.type in ("member_expression",
+                                                              "subscript_expression"):
+                    target = target.child_by_field_name("object")
+                if target is not None and target.type == "identifier":
+                    self.reassigned.add(_text(target))
             elif node.type == "import_statement":
                 source = node.child_by_field_name("source")
                 raw = _string_value(source)
