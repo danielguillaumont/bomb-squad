@@ -214,6 +214,58 @@ def test_wheel_that_gains_a_pth_file(tmp_path):
     assert {s.id for s in report.signals} == {"provenance-missing", "release-age"}
 
 
+def _pypi(registry: Registry, name: str, releases: dict[str, dict[str, bytes]]) -> None:
+    base = "https://files.pythonhosted.org/packages"
+    for version, artifacts in releases.items():
+        urls = []
+        for kind, data in artifacts.items():
+            filename = (f"{name}-{version}-py3-none-any.whl" if kind == "wheel"
+                        else f"{name}-{version}.tar.gz")
+            registry.urls[f"{base}/{filename}"] = data
+            urls.append({"filename": filename, "url": f"{base}/{filename}",
+                         "packagetype": "bdist_wheel" if kind == "wheel" else "sdist",
+                         "digests": {"sha256": hashlib.sha256(data).hexdigest()},
+                         "upload_time_iso_8601": "2026-10-01T00:00:00.000Z"})
+        registry.urls[f"https://pypi.org/pypi/{name}/{version}/json"] = json.dumps(
+            {"info": {}, "urls": urls}).encode()
+
+
+def test_a_release_that_adds_an_sdist_does_not_report_its_wheel_again(tmp_path):
+    registry = Registry()
+    boot = {"thing/__init__.py": "", "thing_boot.pth": "import thing\n"}
+    _pypi(registry, "thing", {
+        "1.0": {"wheel": wheel(boot)},
+        "1.1": {"sdist": tarball({"setup.py": "from setuptools import setup\nsetup()\n"},
+                                 prefix="thing-1.1/"),
+                "wheel": wheel(boot)}})
+    report = diff_registry("pypi:thing@1.0..1.1", registry, NOW)
+    # The wheel is unchanged; only the sdist, and the setup.py it brings, are new.
+    assert [(e.kind, e.path) for e in report.added_entries] == [("setup.py", "sdist/setup.py")]
+    assert report.removed_entries == [] and report.removed_findings == []
+    assert all(not f.path.startswith("wheel/") for f in report.added_findings)
+    assert report.added_files == ["sdist/setup.py"]
+
+
+def test_the_wheel_compared_is_pure_python_or_else_for_linux():
+    from bombsquad.registry import _pick
+
+    def names(*filenames):
+        files = [{"packagetype": "bdist_wheel", "filename": f} for f in filenames]
+        return [f["filename"] for f in _pick(files + [{"packagetype": "sdist",
+                                                       "filename": "x-1.tar.gz"}])]
+
+    assert names("x-1-cp312-cp312-macosx_11_0_arm64.whl", "x-1-py3-none-any.whl") == [
+        "x-1.tar.gz", "x-1-py3-none-any.whl"]
+    assert names("x-1-cp311-cp311-manylinux_2_17_x86_64.whl",
+                 "x-1-cp312-cp312-macosx_11_0_arm64.whl",
+                 "x-1-cp312-cp312-manylinux_2_17_x86_64.manylinux2014_x86_64.whl",
+                 "x-1-cp312-cp312-win_amd64.whl")[1] == (
+        "x-1-cp312-cp312-manylinux_2_17_x86_64.manylinux2014_x86_64.whl")
+    assert names("x-1-cp39-abi3-manylinux_2_17_x86_64.whl",
+                 "x-1-cp310-cp310-manylinux_2_17_x86_64.whl")[1] == (
+        "x-1-cp39-abi3-manylinux_2_17_x86_64.whl")
+
+
 def test_minified_blob_and_local_paths(tmp_path):
     old, new = tmp_path / "old", tmp_path / "new"
     for root in (old, new):
@@ -249,15 +301,31 @@ def test_cli_diff_of_two_archives(tmp_path, capsys):
     ("package/index.js", "package/index.js"),
     ("./package//lib/./a.js", "package/lib/a.js"),
     ("package/../../evil.js", None),
-    ("/etc/passwd", None),
-    ("C:/Windows/evil.dll", None),
     ("package\\..\\evil.js", None),
-    ("package/con.js", None),
-    ("package/a:b.js", None),
-    ("package/trailing.", None),
+    ("..", None),
+    # Installers drop leading slashes and drive letters; names Windows cannot hold are
+    # renamed so the file is still scanned.
+    ("/etc/passwd", "etc/passwd"),
+    ("C:/Windows/evil.dll", "Windows/evil.dll"),
+    ("package/con.js", "package/_con.js"),
+    ("package/a:b.js", "package/a_b.js"),
+    ("mad-3.0.2./index.js", "mad-3.0.2_/index.js"),
+    ("package/...", "package/_"),
 ])
 def test_safe_names(name, expected):
     assert safe_name(name) == expected
+
+
+def test_unpacking_renames_unportable_members(tmp_path):
+    data = tarball({"pkg-1.0./setup.py": "x = 1\n", "pkg-1.0./a|b.py": "y = 2\n"})
+    root, notes = unpack(data, "demo.tar.gz", tmp_path / "out")
+    assert sorted(p.name for p in root.rglob("*") if p.is_file()) == ["a_b.py", "setup.py"]
+    assert len(notes) == 2 and all("was unpacked as" in n for n in notes)
+    empty = io.BytesIO()
+    with zipfile.ZipFile(empty, "w") as archive:
+        archive.writestr("only-a-folder/", "")
+    root, notes = unpack(empty.getvalue(), "x.zip", tmp_path / "empty")
+    assert root == (tmp_path / "empty").resolve() and not list(root.iterdir())
 
 
 def test_unpacking_skips_links_and_escapes(tmp_path):

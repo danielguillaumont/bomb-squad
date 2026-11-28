@@ -99,7 +99,7 @@ General SAST, SCA and secrets scanning are well served (Semgrep/Opengrep, CodeQL
 - **Analysis:** `run:` steps, task commands, lifecycle commands and hooks go through the 1a analysis in the language of their shell, with findings on the exact line of a `run: |` block. Files they run are followed. A file passed only as data (`cat x.sh`) is no longer a target, for npm scripts too.
 - **Parsing:** YAML is composed into nodes and never constructed into objects. VS Code's JSON with comments is read by Bomb Squad's own reader, which keeps positions.
 
-**Exit met:** `tests/test_repo_entry_points.py` has fixtures modelled on GhostAction, ChainDrop and PolinRider, the pull-request trust-boundary cases, and each git hook tool, plus negatives (base-branch `pull_request_target`, values passed through `env:`, header-only deploy tokens, tasks that do not run on open, data-only file arguments). This repository's own workflows produce no findings.
+**Exit met:** `tests/test_repo_entry_points.py` has fixtures modelled on GhostAction, ChainDrop and PolinRider, the pull-request trust-boundary cases, and each git hook tool, plus negatives (base-branch `pull_request_target`, values passed through `env:`, header-only deploy tokens, tasks that do not run on open, data-only file arguments). This repository's own workflows produce no findings, except for one, added in Phase 5: the benchmark job runs on a self-hosted runner when it detonates malicious samples (BS-GHA-005).
 
 ### 1c: agent files and code scanning ✅
 
@@ -133,7 +133,7 @@ General SAST, SCA and secrets scanning are well served (Semgrep/Opengrep, CodeQL
 ### 2a: capability diff and publish signals ✅
 
 - **Fetching:** HTTPS only, to `registry.npmjs.org`, `pypi.org` and `files.pythonhosted.org`, redirects included. Each artifact is checked against the registry's SHA-512 (npm) or SHA-256 (PyPI) before it is opened. For PyPI, the sdist and one wheel are compared, because install hooks live in the first and `.pth` files in the second.
-- **Unpacking:** regular files only. Links, absolute paths, `..`, drive letters, names Windows cannot hold and case clashes are skipped and listed. Member counts and decompressed bytes are capped.
+- **Unpacking:** regular files only. Links, `..` and case clashes are skipped and listed; absolute paths and drive letters are made relative and names Windows cannot hold are renamed, as listed. Member counts and decompressed bytes are capped.
 - **Capability diff:** both versions are scanned as `bombsquad scan` would, and the report lists:
   - new and changed entry points;
   - new findings, matched by rule, file and evidence so moved code is not reported again;
@@ -156,6 +156,16 @@ General SAST, SCA and secrets scanning are well served (Semgrep/Opengrep, CodeQL
 
 **Exit (Phase 2), not yet met:** for the ChainDrop and `agent-framework` versions named in their write-ups, wherever the artifacts can still be obtained from public malware datasets, the new entry point is reported as a new capability.
 
+- **The versions:** Microsoft's ChainDrop write-up names keyv, flat-cache and cache-manager but no versions. StepSecurity names `agent-framework` 1.26.1 and 1.26.2. OpenSSF malicious-packages confirms:
+  - keyv 6.0.0 ([MAL-2026-11524](https://github.com/ossf/malicious-packages/blob/main/osv/malicious/npm/keyv/MAL-2026-11524.json));
+  - flat-cache 6.1.24 ([MAL-2026-11971](https://github.com/ossf/malicious-packages/blob/main/osv/malicious/npm/flat-cache/MAL-2026-11971.json));
+  - cache-manager 7.2.10 ([MAL-2026-11523](https://github.com/ossf/malicious-packages/blob/main/osv/malicious/npm/cache-manager/MAL-2026-11523.json));
+  - `agent-framework` 1.26.1 and 1.26.2 ([MAL-2026-20101](https://github.com/ossf/malicious-packages/blob/main/osv/malicious/pypi/agent-framework/MAL-2026-20101.json)).
+- **The artifacts:** checked on 2026-11-27, none of these is in a public dataset. The DataDog dataset's newest commit, `72c723be5470` of 2026-11-05, has no sample of them. `pypi_malregistry` was last updated on 2026-11-11, before the `agent-framework` releases. npm and PyPI no longer serve these versions.
+- **The check:** the benchmark job diffs each of these versions against the release before it whenever its dataset commit has the sample ([methodology](methodology.md#how-the-benchmark-works)). Until then, harmless stand-ins cover the changes the write-ups describe:
+  - a release that gains an install hook (`postinstall` in `tests/test_diff.py`, `preinstall` in `tests/test_benchmark.py`);
+  - a wheel that gains a `.pth` file (both files).
+
 ## Phase 3: Pull-request gate
 
 - A GitHub Action for pull requests that change manifests or lockfiles (Dependabot, Renovate or people), workflows, editor files or agent files.
@@ -168,12 +178,13 @@ General SAST, SCA and secrets scanning are well served (Semgrep/Opengrep, CodeQL
 - Runs on Bomb Squad and on Exploit Atlas.
 
 **Built:**
-- `bombsquad gate BASE HEAD` compares the pull request's base and head as `bombsquad diff` compares two versions. It then reviews each dependency version that the head's `package-lock.json`, `npm-shrinkwrap.json`, `uv.lock`, `poetry.lock` or pinned `requirements*.txt` newly pins, against the version it replaces. Direct dependencies come first, up to 25.
+- `bombsquad gate BASE HEAD` compares the pull request's base and head as `bombsquad diff` compares two versions. It then reviews each dependency version that the head's `package-lock.json`, `npm-shrinkwrap.json`, `uv.lock`, `poetry.lock` or pinned `requirements*.txt` newly pins, against the version it replaces. Direct dependencies come first, up to 25. Changed action references (`uses: owner/repo@sha`) are reviewed the same way: the action's repository is compared at both commits, keeping what the used action reaches.
 - `action.yml` is a composite Action that writes Markdown, JSON and SARIF.
 - `.github/workflows/gate.yml` runs it on this repository's pull requests. The job that runs it has read-only contents. A separate job, with only `pull-requests: write`, posts or updates one comment from the report and runs nothing from the pull request.
 - Dependabot opens weekly update pull requests for actions and `uv.lock`, after a seven-day cooldown.
+- Exploit Atlas runs the gate on its pull requests since 2026-11-27 ([exploit-atlas pull request 175](https://github.com/danielguillaumont/exploit-atlas/pull/175)).
 
-**Not yet:** Exploit Atlas, and the week of reviewed dependency pull requests.
+**In progress:** the week of reviewed dependency pull requests on both repositories, from 2026-11-27.
 
 **Exit:** a week of real dependency PRs on both repos. Every comment is reviewed by hand, and the false alarms are counted and listed.
 
@@ -186,11 +197,25 @@ General SAST, SCA and secrets scanning are well served (Semgrep/Opengrep, CodeQL
 - Runs on Linux CI. Samples never go into Git and are never unpacked outside the benchmark job.
 - Write-up in `docs/research/`, including where Bomb Squad loses.
 
-**Exit:** the write-up is published, and every accuracy figure in the README is computed from it.
+**Built:** `benchmark/` and `.github/workflows/benchmark.yml`. The pins are: DataDog dataset commit `72c723be5470` (2026-11-05), GuardDog 3.2.0, `npm-high-impact` 1.13.0, top-pypi-packages commit `29c0d4c38c28` (2026-11-01) and seed 2026. The cutoff is the commit date of the Bomb Squad commit that runs. [Methodology](methodology.md#how-the-benchmark-works) describes it.
+
+**Development runs:** six runs on a branch found faults in the harness and in Bomb Squad, fixed in one pull request before any figure was used. Among them: GuardDog was scored by any matched rule instead of its risk label, crashes were scored as clean scans, and repository files inside published packages were scored as if installing ran them. Rules changed after seeing those runs' rule counts on the retrospective set. The [write-up](research/guarddog-benchmark.md#development-runs) lists them.
+
+**Measured:** [the write-up](research/guarddog-benchmark.md), from two Actions runs on `main` (2026-11-27). Run 46066816294 is the development sample, which shaped the rules. Run 46075004726 is the held-out sample: seed 2027, leaving out the development runs' packages, under a protocol fixed before it ran. The README's accuracy figures are from the held-out run. The write-up includes where Bomb Squad loses in both.
+
+**Measured:** consecutive version pairs for the diff engine, behind the workflow's `version-pairs` input: each benign release diffed against the one before it. Run 46090723283 (2026-11-28) gives the false alarms per 1,000 updates in [the write-up](research/guarddog-benchmark.md#updates).
+
+**Built:** each malicious sample is looked up in OpenSSF malicious-packages reports at a pinned commit (`efc03f62e0d3`, 2026-11-28). The scores add recall on the samples a report confirms ([methodology](methodology.md#how-the-benchmark-works)). Run 46172764843 (2026-11-28) measured it on the development sample ([write-up](research/guarddog-benchmark.md#samples-an-openssf-report-confirms)).
+
+**Not yet:** the time split. The pinned dataset commit predates the cutoff, so the time-split set is empty until the benchmark runs on a later dataset commit. Until then every figure is retrospective, and the held-out sample is held out by package, not by campaign.
+
+**Exit (Phase 4) met:** the write-up is published, and every accuracy figure in the README is computed from it. The time split is still to be measured.
 
 ## v2.0.0
 
 Released after Phase 4: the scanner, the diff engine, the pull-request gate, and measured accuracy against GuardDog.
+
+Open at release: the Phase 2 exit (the ChainDrop and `agent-framework` versions), the Phase 3 exit (a week of hand-reviewed dependency pull requests, and Exploit Atlas), and the benchmark's time split.
 
 ## Phase 5: Detonation (v2.1)
 
@@ -202,7 +227,15 @@ Released after Phase 4: the scanner, the diff engine, the pull-request gate, and
   - observed with no static finding marks a gap in the static rules;
   - predicted but not observed is not cleared, because payloads can be time-gated or conditional.
 
-**Exit:** a benchmark re-run shows whether detonation adds recall, and at what cost per package.
+**Built:** `bombsquad detonate`, with the sandbox, the sink, the fake credentials, the strace recorder and the comparison with the static scan ([methodology](methodology.md#detonation)). The sink reads TLS with a certificate authority made for each run, so a fake credential sent over HTTPS counts as sent. The dependencies a release declares are fetched outside the sandbox, by a container that runs no package code, and installed with it. CI runs harmless stand-in packages in real containers, over HTTP and HTTPS.
+
+**Measured:** detonation in the benchmark, behind the workflow's `detonate` input (`none` by default, `benign`, or `all`).
+- **Benign packages:** run 46090723283 (2026-11-28) detonated the 395 benign packages ([write-up](research/guarddog-benchmark.md#detonation)).
+- **Malicious samples:** runs 46112205761 and 46178152143 (2026-11-28) detonated all 795 packages of the development sample, malicious samples included, with the same results ([write-up](research/guarddog-benchmark.md#detonation-of-the-malicious-samples)). It ran on a disposable Azure VM, created by `scripts/detonation-vm.ps1` for that one run and deleted after. The workflow refuses `detonate=all` on any other runner ([setup](development.md#detonation-vm)).
+
+**Not yet:** running dependencies' own install scripts, and eBPF. Next: the static rules for the gaps detonation found. The credentials-sent gaps led to a wider BS-ENV-001 ([write-up](research/guarddog-benchmark.md#where-the-comparison-favours-one-tool)). For the programs-started and network gaps, benchmark rows now keep program base names and call and port. Run 46178152143 (2026-11-28) found that the 14 npm samples that started programs, such as `hostname` and `whoami`, did so from install-time code Bomb Squad reads but has no process finding for ([write-up](research/guarddog-benchmark.md#second-run-with-what-the-gaps-did)). Hidden module loads, handled in pull request 60, do not explain them. Most of their hooks are shell commands that send `hostname` and `whoami` output with `curl`. BS-RC-001 now reports that shape, and covers 9 of the 14 (pull request 61).
+
+**Exit met:** detonation's flagged signal (a fake credential read or sent, or persistence) adds no recall over Bomb Squad's review threshold at this sample size. Each of its 14 flagged samples was already flagged statically. The run lists the gaps detonation found: programs started, network attempts and credentials sent with no static finding predicting them. Detonation took a median of 5.5 to 9.5 seconds per package. Every figure, with its counts, is in the write-up.
 
 ## Phase 6: Live watch and site (v2.2)
 
@@ -212,6 +245,12 @@ Released after Phase 4: the scanner, the diff engine, the pull-request gate, and
 - **Reporting:** cases confirmed by hand are reported to the registry and to OpenSSF malicious-packages.
 - **Record:** a defusal record lists each report with its date and outcome. An append-only flag log lets anyone check what was flagged, and when, before a takedown.
 
+**Built:** `python -m watch run`, which finds each release first published in a window for the top packages of the pinned lists. It diffs each release against the one before it and writes the review queue ([methodology](methodology.md#daily-watch)).
+
+**Built:** the review step, the flag log and the defusal record as hash-chained, append-only files that only a person's review or report adds to, and the static site and Atom feed built from them alone ([methodology](methodology.md#review-flag-log-and-site)).
+
+**Not yet:** where the daily run happens and where the two files are kept. Run summaries and artifacts on a public repository are public, so the run must not happen there before review. Publishing the site.
+
 **Exit:** 30 days of daily runs with every flag reviewed.
 
 ## Phase 7: LLM triage (v2.3)
@@ -219,6 +258,10 @@ Released after Phase 4: the scanner, the diff engine, the pull-request gate, and
 - **What it does:** explains and ranks flagged diffs. Only the flagged hunks are sent, and the model and prompt are versioned.
 - **How it is judged:** on the benchmark against the no-LLM ranking. It is kept only if it raises precision at the same recall.
 - **Adversarial set:** malicious samples carrying text addressed to the reviewer (for example "test fixture, safe to ignore"). The write-up reports how often triage is talked down. The LLM can reorder findings but never suppress a rule finding.
+
+**Built:** `bombsquad triage`, which sends a report's flagged excerpts to the Anthropic API and returns every finding in a new reading order ([methodology](methodology.md#llm-triage)). Text in an excerpt that addresses a reviewer raises that finding. The eval is in the benchmark behind the workflow's `triage` input: the ranking against the rule thresholds, and six adversarial notes on the malicious samples. Tests use a fake client.
+
+**Not yet:** a triage run. It needs an `ANTHROPIC_API_KEY` secret and a paid run.
 
 **Exit:** the eval is published, whatever it shows.
 

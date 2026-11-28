@@ -326,12 +326,36 @@ def test_third_party_actions_by_tag_and_self_hosted_runners(tmp_path):
     assert found(report, "BS-GHA-005")[0].region.line == 6
 
 
+def test_a_self_hosted_runner_chosen_by_an_expression_is_reported(tmp_path):
+    root = build(tmp_path, workflow("""
+        on: workflow_dispatch
+        permissions:
+          contents: read
+        jobs:
+          build:
+            runs-on: ${{ inputs.big && fromJSON('["self-hosted", "gpu"]') || 'ubuntu-latest' }}
+            steps:
+              - run: make
+          plain:
+            runs-on: ${{ inputs.os || 'ubuntu-latest' }}
+            steps:
+              - run: make
+        """))
+    report = scan([root])
+    [hit] = found(report, "BS-GHA-005")
+    assert hit.region.line == 6
+
+
 def test_this_repository_follows_its_own_rules():
     report = scan([ROOT / ".github", ROOT / "action.yml"])
     assert {e.kind for e in report.entry_points} == {
         "workflow job test", "workflow job code-scanning", "workflow job actionlint",
-        "workflow job review", "workflow job comment", "composite action"}
-    assert report.findings == []
+        "workflow job review", "workflow job comment", "composite action",
+        "workflow job benchmark", "workflow job detonate"}
+    # One reviewed exception: the benchmark detonates live samples only on a disposable
+    # self-hosted VM (docs/development.md#detonation-vm), and says so.
+    [finding] = report.findings
+    assert finding.rule.id == "BS-GHA-005" and finding.path.endswith("benchmark.yml")
 
 
 # GitHub Actions: run steps and the files they run ----------------------------------------
@@ -667,3 +691,19 @@ def test_scalar_map_for_literal_blocks():
     scalar = y.ScalarMap.build(Positions(text), node)
     assert scalar.offset() == (1, 2)
     assert scalar.region(node.value.index("two"), node.value.index("two") + 3).line == 4
+
+
+def test_javascript_action_in_a_subfolder_runs_code_elsewhere_in_the_repository(tmp_path):
+    (tmp_path / "upload").mkdir()
+    (tmp_path / "lib").mkdir()
+    (tmp_path / "upload/action.yml").write_text(
+        "name: upload\nruns:\n  using: node24\n  main: ../lib/upload.js\n", encoding="utf-8")
+    (tmp_path / "lib/upload.js").write_text("console.log(process.env.GITHUB_TOKEN);\n",
+                                            encoding="utf-8")
+    report = scan([tmp_path])
+    [entry] = report.entry_points
+    assert [t.endswith("lib/upload.js") for t in entry.targets] == [True]
+    assert {f.rule.id for f in report.findings} == {"BS-CR-001"}
+    outside = tmp_path / "upload"
+    report = scan([outside])  # only the action's folder: lib/ is outside what was given
+    assert report.entry_points[0].targets == []

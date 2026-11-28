@@ -73,7 +73,46 @@ def test_missing_path_is_an_error(capsys):
     assert "not found" in capsys.readouterr().err
 
 
+def test_malformed_assembly_qualified_type_names_do_not_stop_the_scan(tmp_path, capsys):
+    # On .NET (pwsh), reading TypeName.FullName parses the assembly part and throws on
+    # some malformed names; two malicious npm samples stopped whole scans this way.
+    odd = ["[Foo, a/b]", '[Foo, "x"]', "[Foo, a=b=c]", "[Foo, a,b=]", "[Foo, ,]",
+           "[Foo, Version=1.2.3.4.5]", "[Foo, Culture=zz-qq-ww]", "[Foo, a b c]"]
+    (tmp_path / "odd.ps1").write_text("".join(f"$x = {t}::Bar()\n" for t in odd),
+                                      encoding="utf-8")
+    (tmp_path / "ok.ps1").write_text("Remove-Item C:\\x\n", encoding="utf-8")
+    assert main(["scan", str(tmp_path), "--format", "json"]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert {f["rule_id"] for f in report["findings"] if f["path"].endswith("ok.ps1")} == {
+        "BS-FS-001"}
+
+
 def test_decode_keeps_bytes_meaning():
     assert decode("Get-Date\r\n".encode("utf-16"))[0] == "Get-Date\r\n"
     assert decode(b"\xef\xbb\xbfls")[1] == "utf-8-sig"
     assert decode(b"caf\xe9")[1] == "cp1252"
+    # A UTF-16 BOM on bytes that are not UTF-16 (seen in a test file of a popular
+    # package) is read with replacement characters instead of stopping the scan.
+    text, encoding = decode(b"\xff\xfea\x00b\x00\n")
+    assert encoding == "utf-16" and text.startswith("ab")
+
+
+def test_json_on_standard_output_is_ascii_and_files_are_utf8(tmp_path, capsys, monkeypatch):
+    # Piped on Windows, standard output is encoded in the console's code page, which cannot
+    # hold every character: JSON written there must survive any code page.
+    text = "x = 'caf" + chr(0xE9) + " " + chr(0x1F3F4) + "'; eval(x" + chr(0x200B) + ")\n"
+    (tmp_path / "setup.py").write_text(text, encoding="utf-8")
+    raw = io.BytesIO()
+    monkeypatch.setattr(sys, "stdout", io.TextIOWrapper(raw, encoding="cp1252"))
+    for fmt in ("json", "sarif"):
+        assert main(["scan", str(tmp_path), "--format", fmt]) == 0
+        sys.stdout.flush()
+        data = raw.getvalue()
+        raw.seek(0)
+        raw.truncate()
+        assert data.isascii()
+        assert chr(0x1F3F4) in json.dumps(json.loads(data.decode("ascii")), ensure_ascii=False)
+    monkeypatch.undo()
+    out = tmp_path / "report.json"
+    assert main(["scan", str(tmp_path), "--format", "json", "-o", str(out)]) == 0
+    assert chr(0xE9) in out.read_text(encoding="utf-8")
