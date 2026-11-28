@@ -69,14 +69,23 @@ RULES: dict[str, Rule] = {r.id: r for r in (
     ),
     Rule(
         "BS-RC-001", "reconnaissance", "Sends who and where it runs", Level.HIGH,
-        "Code that runs on its own gives a network tool the machine's name, the user's name "
-        "or similar details, from commands such as hostname, whoami or id. A package that "
-        "reports where it was installed can be probing for a target, as packages that copy "
-        "a company's internal package names do.",
+        "Code that runs on its own sends the machine's name, the user's name or similar "
+        "details: a shell network tool given the output of hostname, whoami or id, or "
+        "JavaScript or Python that reads them (os.hostname(), socket.gethostname()) and "
+        "can reach the network. A package that reports where it was installed can be "
+        "probing for a target, as packages that copy a company's internal package names "
+        "do.",
         "Do not install or run this until the code has been reviewed by hand. Check where "
         "the details are sent.",
-        ("Only shell code is checked. Details sent by other languages are not reported "
-         "here.",),
+        ("In JavaScript and Python the analysis does not prove the details read are the "
+         "data that is sent.",),
+    ),
+    Rule(
+        "BS-RC-002", "reconnaissance", "Reads who and where it runs", Level.INFO,
+        "The code reads the machine's name, the user's name or the "
+        "network interfaces. Logging and telemetry do this; so does code that reports "
+        "where it was installed.",
+        "Check where the details go.",
     ),
     Rule(
         "BS-EX-001", "exfiltration", "Collects secrets and can send them out", Level.HIGH,

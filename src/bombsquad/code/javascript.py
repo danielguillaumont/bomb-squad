@@ -53,6 +53,10 @@ STRING_METHODS = frozenset({"replace", "replaceAll", "concat", "toLowerCase",
                             "toUpperCase", "trim"})
 GLOBAL_OBJECTS = frozenset({"global", "globalThis", "window", "self", "this"})
 IDENTIFIER = re.compile(r"[A-Za-z_$][\w$]*")
+# Calls and variables that tell who and where the code runs.
+JS_IDENTITY = frozenset({"os.hostname", "os.userInfo", "os.networkInterfaces"})
+IDENTITY_VARIABLES = frozenset({"USER", "USERNAME", "LOGNAME", "HOSTNAME", "COMPUTERNAME",
+                                "USERDOMAIN"})
 FUNCTIONS = frozenset({"function_declaration", "function_expression", "function",
                        "arrow_function", "method_definition", "generator_function",
                        "generator_function_declaration"})
@@ -491,6 +495,8 @@ class _Analysis:
                 self.fold(first) in SPAWN_BINDINGS):
             self.hit("BS-PRC-001", node, [f"loads Node's internal {self.fold(first)} binding"])
             return
+        if name in JS_IDENTITY:
+            self.hit("BS-RC-002", node, [f"calls {name}"])
         if name.split(".")[0] in NETWORK_MODULES and self.from_module(function):
             self.network_calls.append((CodeHit("BS-NET-003", self.region(node),
                                                clip(_text(node)), [f"calls {name}"]),
@@ -575,6 +581,9 @@ class _Analysis:
                 reference = credential_reference(_text(prop))
                 if reference:
                     self.hit("BS-CR-001", parent, [f"reads {reference}"])
+                elif _string_value(prop) in IDENTITY_VARIABLES or _text(prop) in (
+                        IDENTITY_VARIABLES):
+                    self.hit("BS-RC-002", parent, [f"reads {_text(parent)}"])
             return
         how = None
         if parent.type == "arguments" and parent.parent is not None:

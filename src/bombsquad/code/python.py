@@ -47,6 +47,11 @@ SENDING_CALLS = frozenset({"get", "post", "put", "patch", "delete", "head", "opt
                            "getaddrinfo", "gethostbyname", "gethostbyname_ex"})
 CONNECTING_CLASSES = frozenset({"smtplib.SMTP", "smtplib.SMTP_SSL", "ftplib.FTP",
                                 "ftplib.FTP_TLS", "telnetlib.Telnet"})
+# Calls and variables that tell who and where the code runs.
+PY_IDENTITY = frozenset({"socket.gethostname", "socket.getfqdn", "getpass.getuser",
+                         "os.getlogin", "platform.node", "platform.uname", "os.uname"})
+IDENTITY_VARIABLES = frozenset({"USER", "USERNAME", "LOGNAME", "HOSTNAME", "COMPUTERNAME",
+                                "USERDOMAIN"})
 MAIN_GUARD = ast.Pass()  # stands for code under `if __name__ == "__main__":`
 LOAD_DEPTH = 4
 ENV_SERIALIZERS = frozenset({"json.dumps", "str", "repr", "print", "pprint.pprint",
@@ -356,6 +361,10 @@ class _Analysis(ast.NodeVisitor):
         name = self.dotted(node.func) or ""
         first = node.args[0] if node.args else None
         self.calls.append((node, self.context[-1]))
+        if name in PY_IDENTITY or (
+                name in ("os.getenv", "os.environ.get") and isinstance(first, ast.Constant)
+                and first.value in IDENTITY_VARIABLES):
+            self.hit("BS-RC-002", node, [f"calls {name}"])
         if self.sends(name) and name not in NOT_NETWORK:
             source = ast.get_source_segment(self.text, node) or ""
             self.network_calls.append((CodeHit("BS-NET-003", self.region(node), clip(source),
@@ -414,6 +423,12 @@ class _Analysis(ast.NodeVisitor):
             words = [self.word(e) for e in first.elts]
             return command_line(words) if words and None not in words else None
         return self.word(first)
+
+    def visit_Subscript(self, node: ast.Subscript) -> None:
+        if self.is_environ(node.value) and isinstance(node.slice, ast.Constant) and (
+                node.slice.value in IDENTITY_VARIABLES):
+            self.hit("BS-RC-002", node, [f"reads os.environ[{node.slice.value!r}]"])
+        self.generic_visit(node)
 
     def visit_For(self, node: ast.For) -> None:
         if self.is_environ(node.iter):
