@@ -597,3 +597,24 @@ def test_scores_list_what_samples_with_each_gap_did():
     detail = score._gap_detail(rows)
     assert detail["programs_started"] == {"samples": 2, "programs": [("curl", 2), ("sh", 1)]}
     assert detail["network"] == {"samples": 1, "connections": [("connect 443", 1)]}
+
+
+def test_js_shape_keeps_counts_and_program_names_only(tmp_path):
+    from benchmark.shape import shape
+
+    (tmp_path / "package.json").write_text(json.dumps(
+        {"name": "demo", "scripts": {"postinstall": "node setup.js && curl example.invalid"}}))
+    (tmp_path / "setup.js").write_text(
+        "const r = require; r('child_process').exec('hostname');\n"
+        "const m = load(); m.spawn('x');\n"
+        "require(process.env.SECRET_NAME);\n", encoding="utf-8")
+    result = shape(tmp_path)
+    assert result["hook_programs"] == {"curl": 1, "node": 1}
+    counts = result["counts"]
+    assert counts["exec_calls_traced"] == 1
+    assert counts["spawn_calls_not_traced"] == 1
+    assert counts["require_not_worked_out"] == 1
+    assert counts["files_with_process_rule"] == 1
+    assert all(isinstance(v, int) for v in counts.values())
+    text = json.dumps(result)
+    assert "hostname" not in text and "SECRET_NAME" not in text and "example" not in text

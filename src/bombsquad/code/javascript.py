@@ -49,6 +49,9 @@ REQUIRE_FUNCTIONS = frozenset({
 })
 # Node's internal bindings that start processes without child_process.
 SPAWN_BINDINGS = frozenset({"spawn_sync", "process_wrap"})
+STRING_METHODS = frozenset({"replace", "replaceAll", "concat", "toLowerCase",
+                            "toUpperCase", "trim"})
+IDENTIFIER = re.compile(r"[A-Za-z_$][\w$]*")
 FOLD_DEPTH = 8
 FOLD_CHARS = 4096
 EVAL_DEPTH = 3  # code passed to eval as a fixed string is analysed this many levels deep
@@ -129,6 +132,9 @@ class _Analysis:
         self.constants: dict[str, str] = {}
         self.objects: dict[str, dict[str, str]] = {}
         self.reassigned: set[str] = set()
+        # Local names for require: `const r = require`, or the parameter it is passed to,
+        # as in `(function (r) { ... })(require)`.
+        self.require_names: set[str] = set()
         self.text = text
         self.positions = Positions(text)
         self.tree = _parser(_kind_for(path)).parse(text.encode("utf-8"))
@@ -187,6 +193,11 @@ class _Analysis:
                         fields[key_text] = folded_value
                 if fields:
                     self.objects[_text(name)] = fields
+            elif value is not None and value.type == "array":
+                items = [self.fold(item) for item in value.named_children]
+                fields = {str(i): item for i, item in enumerate(items) if item is not None}
+                if fields:
+                    self.objects[_text(name)] = fields
         module = self.required_module(value)
         if module is None or name is None:
             return
@@ -199,6 +210,39 @@ class _Analysis:
                 if key is not None and local is not None and local.type in (
                         "identifier", "shorthand_property_identifier_pattern"):
                     self.aliases[_text(local)] = f"{module}.{_text(key)}"
+
+    def require_name(self, node) -> None:
+        """Record a local name given require itself."""
+        if node.type == "variable_declarator":
+            name = node.child_by_field_name("name")
+            value = node.child_by_field_name("value")
+            if name is not None and name.type == "identifier" and value is not None and (
+                    re.sub(r"\s+", "", _text(value)) in REQUIRE_FUNCTIONS):
+                self.require_names.add(_text(name))
+            return
+        if node.type != "call_expression":
+            return
+        function = node.child_by_field_name("function")
+        while function is not None and function.type == "parenthesized_expression" and (
+                function.named_children):
+            function = function.named_children[0]
+        args = node.child_by_field_name("arguments")
+        if function is None or args is None or function.type not in (
+                "function_expression", "function", "arrow_function"):
+            return
+        params = function.child_by_field_name("parameters")
+        if params is None:
+            single = function.child_by_field_name("parameter")  # `r => ...`
+            params_list = [single] if single is not None else []
+        else:
+            params_list = [p for p in params.named_children if p.type == "identifier"
+                           or p.type == "required_parameter"]
+        for param, arg in zip(params_list, args.named_children, strict=False):
+            if param.type == "required_parameter":
+                param = param.child_by_field_name("pattern")
+            if param is not None and param.type == "identifier" and (
+                    re.sub(r"\s+", "", _text(arg)) in REQUIRE_FUNCTIONS):
+                self.require_names.add(_text(param))
 
     def fold(self, node, depth: int = 0) -> str | None:
         """The string an expression always has, when it is built only from literals: joined
@@ -223,7 +267,12 @@ class _Analysis:
             if obj is None or key is None or obj.type != "identifier" or (
                     _text(obj) in self.reassigned):
                 return None
-            key_text = _text(key) if kind == "member_expression" else self.fold(key, depth + 1)
+            if kind == "member_expression":
+                key_text = _text(key)
+            elif key.type == "number":
+                key_text = _number_key(_text(key))
+            else:
+                key_text = self.fold(key, depth + 1)
             return self.objects.get(_text(obj), {}).get(key_text) if key_text else None
         if kind == "binary_expression":
             operator = node.child_by_field_name("operator")
@@ -254,6 +303,38 @@ class _Analysis:
         obj = function.child_by_field_name("object")
         prop = function.child_by_field_name("property")
         method = _text(prop) if prop is not None else ""
+        if method == "join" and obj is not None and obj.type == "call_expression":
+            # 'ssecorp_dlihc'.split('').reverse().join('')
+            sep = self.fold(values[0], depth + 1) if values else ","
+            reverse = obj.child_by_field_name("function")
+            if reverse is not None and reverse.type == "member_expression" and _text(
+                    reverse.child_by_field_name("property") or reverse) == "reverse":
+                pieces = self.split(reverse.child_by_field_name("object"), depth + 1)
+                if pieces is not None and sep is not None:
+                    return sep.join(reversed(pieces))[:FOLD_CHARS]
+                return None
+            pieces = self.split(obj, depth + 1)
+            if pieces is not None and sep is not None:
+                return sep.join(pieces)[:FOLD_CHARS]
+            return None
+        if method in STRING_METHODS and obj is not None:
+            base = self.fold(obj, depth + 1)
+            folded = [self.fold(v, depth + 1) for v in values]
+            if base is None or any(a is None for a in folded):
+                return None
+            strings = [a for a in folded if a is not None]
+            if method in ("replace", "replaceAll") and len(strings) == 2:
+                return base.replace(strings[0], strings[1],
+                                    1 if method == "replace" else -1)[:FOLD_CHARS]
+            if method == "concat":
+                return (base + "".join(strings))[:FOLD_CHARS]
+            if not strings and method == "toLowerCase":
+                return base.lower()
+            if not strings and method == "toUpperCase":
+                return base.upper()
+            if not strings and method == "trim":
+                return base.strip()
+            return None
         if method == "join" and obj is not None and obj.type == "array":
             sep = self.fold(values[0], depth + 1) if values else ","
             parts = [self.fold(v, depth + 1) for v in obj.named_children]
@@ -271,11 +352,42 @@ class _Analysis:
                 return _decode(self.fold(inner_values[0], depth + 1), encoding)
         return None
 
+    def split(self, node, depth: int) -> list[str] | None:
+        """The pieces of `'...'.split(sep)` on a folded string."""
+        if node is None or node.type != "call_expression" or depth > FOLD_DEPTH:
+            return None
+        function = node.child_by_field_name("function")
+        args = node.child_by_field_name("arguments")
+        if function is None or function.type != "member_expression" or args is None or (
+                _text(function.child_by_field_name("property") or function) != "split"):
+            return None
+        base = self.fold(function.child_by_field_name("object"), depth + 1)
+        sep = self.fold(args.named_children[0], depth + 1) if args.named_children else None
+        if base is None or sep is None:
+            return None
+        return list(base) if sep == "" else base.split(sep)
+
+    def dotted(self, node) -> str:
+        """A callee as a dotted name, with computed keys that fold to a name written as
+        properties: `global['req' + 'uire']` is `global.require`."""
+        if node.type == "subscript_expression":
+            obj = node.child_by_field_name("object")
+            key = self.fold(node.child_by_field_name("index"))
+            if obj is not None and key is not None and IDENTIFIER.fullmatch(key):
+                return f"{self.dotted(obj)}.{key}"
+        if node.type == "member_expression":
+            obj = node.child_by_field_name("object")
+            prop = node.child_by_field_name("property")
+            if obj is not None and prop is not None:
+                return f"{self.dotted(obj)}.{_text(prop)}"
+        return re.sub(r"\s+", "", _text(node))
+
     def is_require(self, function) -> bool:
         """require itself, another route to it, or the function `createRequire` returns."""
         if function is None:
             return False
-        if re.sub(r"\s+", "", _text(function)) in REQUIRE_FUNCTIONS:
+        text = self.dotted(function)
+        if text in REQUIRE_FUNCTIONS or text in self.require_names:
             return True
         if function.type == "call_expression":
             maker = function.child_by_field_name("function")
@@ -296,7 +408,7 @@ class _Analysis:
 
     def resolve(self, node) -> str:
         """Dotted name of a callee, with local aliases replaced by their module."""
-        text = re.sub(r"\s+", "", _text(node))
+        text = self.dotted(node)
         head, _, rest = text.partition(".")
         if head in self.aliases:
             return self.aliases[head] + ("." + rest if rest else "")
@@ -306,6 +418,11 @@ class _Analysis:
             prop = node.child_by_field_name("property")
             if module and prop is not None:
                 return f"{module}.{_text(prop)}"
+        if node.type == "subscript_expression":
+            module = self.required_module(node.child_by_field_name("object"))
+            key = self.fold(node.child_by_field_name("index"))
+            if module and key:
+                return f"{module}.{key}"
         return text
 
     # Rules -------------------------------------------------------------------------------
@@ -473,6 +590,8 @@ class _Analysis:
         if root.has_error:
             self.result.notes.append("The file has syntax errors; rules ran on what parsed.")
         nodes = list(_walk(root))
+        for node in nodes:
+            self.require_name(node)
         for node in nodes:  # aliases first, so calls before their binding still resolve
             if node.type == "variable_declarator":
                 self.bind(node)
@@ -513,6 +632,13 @@ class _Analysis:
                          [f"{held[0]} holds process.env, and is {self.sink(name)}"])
         self.result.hits.extend(packed_code(self.text, self.positions))
         return self.result
+
+
+def _number_key(text: str) -> str | None:
+    try:
+        return str(int(text, 0))
+    except ValueError:
+        return None
 
 
 def _decode(text: str | None, encoding: str | None) -> str | None:

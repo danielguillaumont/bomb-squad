@@ -13,7 +13,17 @@ from dataclasses import asdict
 from datetime import UTC, date, datetime
 from pathlib import Path
 
-from benchmark import benign, detonation, incidents, openssf, samples, score, tools, triage_eval
+from benchmark import (
+    benign,
+    detonation,
+    incidents,
+    openssf,
+    samples,
+    score,
+    shape,
+    tools,
+    triage_eval,
+)
 from bombsquad import __version__
 from bombsquad.powershell.parser import ParserUnavailable, find_powershell
 from bombsquad.registry import http_get
@@ -101,6 +111,11 @@ def _evaluate(row: dict, args, sample: samples.Sample | None) -> dict:
             return row
         findings: list | None = [] if args.triage else None
         row["bombsquad"] = tools.bombsquad(root, findings=findings)
+        if row["ecosystem"] == "npm":
+            try:
+                row["js_shape"] = shape.shape(root)
+            except Exception as exc:  # a diagnostic that fails is reported, not fatal
+                row["js_shape"] = {"error": exc.__class__.__name__}
         if findings:
             result = triage_eval.evaluate(findings, _triage_client(), sample is not None)
             if result is not None:
