@@ -25,6 +25,13 @@ function Get-Span($extent) {
     }
 }
 
+# A type name as written. FullName parses an assembly-qualified name such as
+# [Foo, Bar=...] and throws on a malformed one, so the plain name is the fallback.
+function Get-TypeName($typeName) {
+    try { return [string]$typeName.FullName } catch { }
+    try { return [string]$typeName.Name } catch { return '' }
+}
+
 # Returns a folded string for an expression built only from literals, or $null.
 function Get-Folded($node) {
     if ($null -eq $node) { return $null }
@@ -49,7 +56,7 @@ function Get-Folded($node) {
             return $null
         }
         'ConvertExpressionAst' {
-            $tn = $node.Type.TypeName.FullName.ToLowerInvariant()
+            $tn = (Get-TypeName $node.Type.TypeName).ToLowerInvariant()
             if ($tn -eq 'string') { return Get-Folded $node.Child }
             if ($tn -eq 'char') {
                 $c = $node.Child
@@ -122,7 +129,7 @@ function Get-FoldedList($node) {
     } elseif ($node -is [System.Management.Automation.Language.CommandExpressionAst]) {
         return Get-FoldedList $node.Expression
     } elseif ($node -is [System.Management.Automation.Language.ConvertExpressionAst]) {
-        $tn = $node.Type.TypeName.FullName.ToLowerInvariant()
+        $tn = (Get-TypeName $node.Type.TypeName).ToLowerInvariant()
         if ($tn -eq 'char[]') {
             $codes = Get-FoldedList $node.Child
             if ($null -eq $codes) { return $null }
@@ -155,6 +162,49 @@ function Get-VariableNames($node) {
     $found = $node.FindAll({ param($n) $n -is [System.Management.Automation.Language.VariableExpressionAst] }, $true)
     foreach ($v in $found) { $names.Add($v.VariablePath.UserPath) }
     return ,$names.ToArray()
+}
+
+function Get-NameChoices($command) {
+    # `& $Tool` where $Tool is a parameter of the enclosing function, or of the script outside
+    # any function, that [ValidateSet()] restricts to string literals: PowerShell refuses any
+    # other value, so these are the commands it can run. Not when anything in that function
+    # or script assigns the variable, which in a nested scope would make a new, unrestricted one.
+    if ($command.InvocationOperator.ToString() -eq 'Unknown') { return $null }
+    $first = $command.CommandElements[0]
+    if ($first -isnot [System.Management.Automation.Language.VariableExpressionAst]) { return $null }
+    $name = $first.VariablePath.UserPath
+    $scope = $command.Parent
+    while ($null -ne $scope -and $scope -isnot [System.Management.Automation.Language.FunctionDefinitionAst]) {
+        if ($null -eq $scope.Parent) { break }
+        $scope = $scope.Parent
+    }
+    $params = $null
+    if ($scope -is [System.Management.Automation.Language.FunctionDefinitionAst]) {
+        $params = if ($null -ne $scope.Parameters) { $scope.Parameters }
+                  elseif ($null -ne $scope.Body.ParamBlock) { $scope.Body.ParamBlock.Parameters }
+    } elseif ($scope -is [System.Management.Automation.Language.ScriptBlockAst] -and $null -ne $scope.ParamBlock) {
+        $params = $scope.ParamBlock.Parameters
+    }
+    if ($null -eq $params) { return $null }
+    $param = $params | Where-Object { $_.Name.VariablePath.UserPath -eq $name } | Select-Object -First 1
+    if ($null -eq $param) { return $null }
+    $assigned = $scope.FindAll({ param($n)
+            ($n -is [System.Management.Automation.Language.AssignmentStatementAst] -and
+             $n.Left -is [System.Management.Automation.Language.VariableExpressionAst] -and
+             $n.Left.VariablePath.UserPath -eq $name) -or
+            ($n -is [System.Management.Automation.Language.ForEachStatementAst] -and
+             $n.Variable.VariablePath.UserPath -eq $name) }, $true)
+    if (@($assigned).Count -gt 0) { return $null }
+    foreach ($attr in $param.Attributes) {
+        if ($attr -isnot [System.Management.Automation.Language.AttributeAst]) { continue }
+        if ($attr.TypeName.Name -notin @('ValidateSet', 'System.Management.Automation.ValidateSet')) { continue }
+        $values = @($attr.PositionalArguments)
+        $literal = @($values | Where-Object { $_ -is [System.Management.Automation.Language.StringConstantExpressionAst] })
+        if ($values.Count -gt 0 -and $literal.Count -eq $values.Count) {
+            return ,[string[]]@($literal | ForEach-Object { $_.Value })
+        }
+    }
+    return $null
 }
 
 function Get-PipelineInfo($command) {
@@ -217,13 +267,14 @@ function ConvertTo-Document($doc) {
             elements       = $elements
             pipeline       = $pipe.span
             pipeline_index = $pipe.index
+            name_choices   = (Get-NameChoices $c)
         }
     })
 
     $invocations = @(foreach ($m in $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.InvokeMemberExpressionAst] }, $true)) {
         $typeName = $null
         if ($m.Expression -is [System.Management.Automation.Language.TypeExpressionAst]) {
-            $typeName = $m.Expression.TypeName.FullName
+            $typeName = Get-TypeName $m.Expression.TypeName
         }
         # A list keeps a $null for each argument that is not a literal, so positions hold.
         $argValues = New-Object System.Collections.Generic.List[object]
@@ -259,7 +310,7 @@ function ConvertTo-Document($doc) {
     foreach ($t in $ast.FindAll({ param($n)
             $n -is [System.Management.Automation.Language.TypeExpressionAst] -or
             $n -is [System.Management.Automation.Language.TypeConstraintAst] }, $true)) {
-        $strings.Add([ordered]@{ value = $t.TypeName.FullName; span = (Get-Span $t.Extent); folded = $false })
+        $strings.Add([ordered]@{ value = (Get-TypeName $t.TypeName); span = (Get-Span $t.Extent); folded = $false })
     }
 
     $assignments = @(foreach ($a in $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.AssignmentStatementAst] }, $true)) {
@@ -290,7 +341,27 @@ $raw = [Console]::In.ReadToEnd()
 $requestJson = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($raw.Trim()))
 $request = ConvertFrom-Json -InputObject $requestJson
 
-$documents = @(foreach ($doc in @($request.documents)) { ConvertTo-Document $doc })
+# One document that the walk cannot handle is reported as a parse error of that
+# document, so it cannot stop the others from being analysed.
+$documents = @(foreach ($doc in @($request.documents)) {
+    try { ConvertTo-Document $doc }
+    catch {
+        [ordered]@{
+            id           = $doc.id
+            parse_errors = @([ordered]@{
+                message  = "Bomb Squad could not read this code's syntax tree: $($_.Exception.Message)"
+                error_id = 'BombSquadWalkFailed'
+                span     = [ordered]@{ start = 0; end = 0; line = 1; column = 1; end_line = 1; end_column = 1 }
+            })
+            commands     = @()
+            invocations  = @()
+            strings      = @()
+            assignments  = @()
+            functions    = @()
+            usings       = @()
+        }
+    }
+})
 $response = [ordered]@{
     parser    = [ordered]@{
         edition = [string]$PSVersionTable.PSEdition

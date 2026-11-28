@@ -68,6 +68,17 @@ RULES: dict[str, Rule] = {r.id: r for r in (
         "View the file with invisible characters shown and remove any that are not needed.",
     ),
     Rule(
+        "BS-RC-001", "reconnaissance", "Sends who and where it runs", Level.HIGH,
+        "Code that runs on its own gives a network tool the machine's name, the user's name "
+        "or similar details, from commands such as hostname, whoami or id. A package that "
+        "reports where it was installed can be probing for a target, as packages that copy "
+        "a company's internal package names do.",
+        "Do not install or run this until the code has been reviewed by hand. Check where "
+        "the details are sent.",
+        ("Only shell code is checked. Details sent by other languages are not reported "
+         "here.",),
+    ),
+    Rule(
         "BS-EX-001", "exfiltration", "Collects secrets and can send them out", Level.HIGH,
         "Code that runs on its own both collects credentials or the environment and can "
         "reach the network. That combination is the shape of a credential stealer.",

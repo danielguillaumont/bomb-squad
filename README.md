@@ -51,6 +51,7 @@ demo-package/package.json
 - network access, and downloads piped into a shell;
 - credential files and token variables (`~/.npmrc`, `~/.aws/credentials`, `GITHUB_TOKEN`), and code that collects the whole environment;
 - both of those reachable from one entry point, reported once at the entry point as **BS-EX-001**;
+- shell code that gives a network tool who and where it runs (`curl …/$(whoami)/$(hostname)`, `hostname | xargs nslookup`), as **BS-RC-001**;
 - text evaluated as code, and decoded data that is then run;
 - packed or obfuscated code, and other programs started.
 
@@ -65,30 +66,57 @@ demo-package/package.json
 - `-EncodedCommand`, `-Command` text and base64 literals, decoded and analysed;
 - names assembled from string literals, aliases, native tools, and en and em dashes in place of `-`.
 
-Every finding carries its source location, the evidence, how it was reached and what the analysis could not see. Accuracy has not been measured yet. The benchmark against GuardDog is [Phase 4](docs/roadmap.md#phase-4-benchmark-against-guarddog), and until it runs this README states no detection rates. **No findings does not mean safe.**
+Every finding carries its source location, the evidence, how it was reached and what the analysis could not see. **No findings does not mean safe.**
+
+## How accurate it is
+
+Measured against GuardDog 3.2.0 on the same packages, in a held-out run on 2026-11-27 whose protocol was fixed before it ran. The packages were 200 npm and 200 PyPI samples from the DataDog malicious-software-packages-dataset at commit `72c723be5470` (2026-11-05), and 200 npm and 197 PyPI releases of popular packages. None of them was used while the rules were tuned. Bomb Squad's figures are at a review or high finding; GuardDog's are at its `suspicious` or `high_risk` label.
+
+| | Malicious found, Bomb Squad | Malicious found, GuardDog | Popular releases flagged, Bomb Squad | Popular releases flagged, GuardDog |
+|---|---|---|---|---|
+| npm | 53.0% (106/200) | 70.0% (140/200) | 3.0% (6/200) | 0.5% (1/200) |
+| PyPI | 71.5% (143/200) | 88.5% (177/200) | 8.6% (17/197) | 14.7% (29/197) |
+
+GuardDog finds more. Bomb Squad looks only at what runs on install and the code it reaches. It flags none of the 73 npm and 15 PyPI samples where it found no install-time entry point, such as payloads that run on import or require. On npm samples with an install-time entry point, it finds 84.8% (106/125) to GuardDog's 80.8% (101/125). 76 of the PyPI samples share one pattern that both tools catch. Without them, the PyPI figures are 54.0% (67/124) for Bomb Squad and 81.5% (101/124) for GuardDog.
+
+The sample is held out by package, not by campaign: the same PyPI pattern was in the development sample, which shaped the rules. The dataset was mostly found by GuardDog, and there is no after-cutoff measure yet. The [write-up](docs/research/guarddog-benchmark.md) has the full tables for both samples, where Bomb Squad loses, its false positives checked by hand, and the pins.
 
 ## Use it
 
 Requires Python 3.12. PowerShell files and command lines also need PowerShell: PowerShell 7 (`pwsh`) on any OS, or Windows PowerShell 5.1.
 
 ```powershell
-uv tool install git+https://github.com/danielguillaumont/bomb-squad
+uv tool install git+https://github.com/danielguillaumont/bomb-squad@v2.0.1
 bombsquad scan .\some-package               # files or directories
 Get-Clipboard | bombsquad scan -             # check a pasted command before running it
+bombsquad scan .\unpacked-pkg --package      # as a published package: workflows and hooks in it are info
 bombsquad scan . --format sarif -o bombsquad.sarif --fail-on high
 bombsquad diff npm:some-package@1.4.2..1.4.3   # what an update newly gains
 bombsquad diff pypi:some-package@2.0..2.1 --format json
 bombsquad diff npm:some-package@1.4.2..1.4.3 --source --record tags.json
 bombsquad diff old.tgz new.tgz                 # two local folders or archives
+bombsquad detonate npm:some-package@1.4.3      # Linux with Docker: run it in a sandbox
 ```
 
-Output is text, JSON or SARIF 2.1.0 (for GitHub code scanning). `--fail-on high|review|info` sets a non-zero exit code for CI.
+Output is text, JSON or SARIF 2.1.0 (for GitHub code scanning). JSON and SARIF are UTF-8 in a file (`-o`) and ASCII with escapes on standard output, so they stay valid when piped on Windows. `--fail-on high|review|info` sets a non-zero exit code for CI.
 
 `bombsquad diff` downloads both versions from npm or PyPI, checks each against the registry's hash, unpacks them without running anything, and scans both. It reports new and changed entry points, new findings, code files that gained a minified line, and publish signals: a different publisher or maintainers, provenance that went missing, a changed repository, and how recently the new version was published. With `--source` it also compares the new version with its GitHub repository at the release tag, listing files only in the package or changed from the source, and with `--record` it keeps each tag's commit so a tag that later moves is reported.
 
+`bombsquad detonate` is the one command that runs a package, and only inside a throwaway container:
+- **Isolation:** no host folders are mounted, and its network reaches only a local sink.
+- **Bait:** fake credentials are placed where stealers look.
+- **What it records:** which fake credentials were read or sent, network attempts and programs started, set against what the static scan predicted. Something predicted but not observed is not cleared.
+
+It runs only on Linux, and is meant for disposable CI runners ([methodology](docs/methodology.md#detonation)).
+
+`bombsquad triage report.json` is opt-in LLM triage of a JSON report from `scan` or `diff`. It needs the `triage` extra and an Anthropic API key.
+- **What it sends:** only the flagged excerpts.
+- **What it returns:** every finding, in a suggested reading order. It never drops one.
+- **Text aimed at the reviewer:** an excerpt that addresses a reviewer raises its finding ([methodology](docs/methodology.md#llm-triage)).
+
 ### In pull requests
 
-`bombsquad gate` reports what a pull request newly runs: new entry points and findings in the repository, and what each dependency version its lockfiles newly pin gains from the registry. As a GitHub Action:
+`bombsquad gate` reports what a pull request newly runs: new entry points and findings in the repository, what each dependency version its lockfiles newly pin gains from the registry, and what each updated action gains between its old and new commit. As a GitHub Action:
 
 ```yaml
 on: pull_request
@@ -111,12 +139,13 @@ It writes the report to the job summary and outputs the paths of Markdown, JSON 
 
 ## How it stays safe
 
-The input is data, never code:
+Scanning treats the input as data, never code:
 
 - PowerShell is parsed by `Parser.ParseInput` in a separate process, in an empty working directory. `using module` and `using assembly` statements are blanked first, because the parser opens the files they name.
 - JavaScript, TypeScript and shell are parsed with tree-sitter, and Python with the standard library's `ast`. Nothing is imported or evaluated.
 - YAML is composed into nodes with PyYAML's safe loader and never constructed into objects. VS Code's JSON with comments is read by Bomb Squad's own reader. Markdown is split into prose, code and comments without rendering it.
 - Only files inside the scanned directories are followed, and symlinked files are skipped.
+- `bombsquad detonate` is the exception, and runs a package only inside a container: no mounts, an unprivileged user with no capabilities, and a network that reaches only the sink. See the [threat model](docs/threat-model.md).
 - `bombsquad diff` fetches only over HTTPS from the npm and PyPI hosts, and from GitHub with `--source`, refuses artifacts whose hash differs from the registry's, and unpacks only regular files that stay inside a temporary folder.
 
 See the [threat model](docs/threat-model.md) for the rest, and [methodology](docs/methodology.md) for what each rule matches and its limits.

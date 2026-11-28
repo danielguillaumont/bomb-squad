@@ -1,0 +1,258 @@
+name: Benchmark
+
+# Bomb Squad and GuardDog on the same malicious and benign packages. Runs only here, on a
+# disposable Linux runner: samples are fetched and unpacked inside this job and never
+# committed. The uploaded results keep names, versions, rule IDs and levels, not samples.
+on:
+  workflow_dispatch:
+    inputs:
+      dataset-commit:
+        description: DataDog/malicious-software-packages-dataset commit to sample from
+        default: 72c723be547033c558244520524b117c8d71663b
+      per-ecosystem:
+        description: Malicious packages per ecosystem
+        default: "200"
+      benign-per-ecosystem:
+        description: Benign releases per ecosystem
+        default: "200"
+      seed:
+        description: Sampling seed
+        default: "2026"
+      leave-out:
+        description: >-
+          Selections of earlier runs to leave out, as SEED:COUNT pairs separated by commas
+          (2026:200,2026:5 for a held-out sample). Exact only on the same dataset commit.
+        default: ""
+      version-pairs:
+        description: >-
+          Also diff each benign release against the release before it, as the pull-request
+          gate reviews an update, and count the false alarms.
+        type: boolean
+        default: true
+      detonate:
+        description: >-
+          Also detonate packages in the sandbox: none, benign (the popular releases only), or
+          all (the malicious samples too, only on a disposable self-hosted VM; see
+          docs/development.md#detonation-vm). See docs/methodology.md#detonation.
+        type: choice
+        options: [none, benign, all]
+        default: none
+      triage:
+        description: >-
+          Also run LLM triage on each package's flagged findings, and the adversarial notes
+          on malicious samples. Calls the Anthropic API (paid) with the ANTHROPIC_API_KEY
+          secret. Not with detonate=all. See docs/methodology.md#llm-triage.
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: benchmark
+  cancel-in-progress: false
+
+env:
+  GUARDDOG_VERSION: "3.2.0"
+  # GuardDog's own dependencies, resolved as they were a week before the cutoff.
+  GUARDDOG_DEPENDENCIES_AS_OF: "2026-11-20T00:00:00Z"
+
+jobs:
+  benchmark:
+    name: Benchmark against GuardDog
+    # Live malicious samples are detonated only on a disposable VM registered as an
+    # ephemeral runner for one run, never on GitHub's shared runners. Everything else runs
+    # on GitHub-hosted runners.
+    runs-on: ${{ inputs.detonate == 'all' && fromJSON('["self-hosted", "linux", "x64", "bombsquad-detonation"]') || 'ubuntu-latest' }}
+    timeout-minutes: 340
+    steps:
+      - name: Check where detonation runs
+        if: inputs.detonate == 'all'
+        run: |
+          if [[ "$RUNNER_ENVIRONMENT" != "self-hosted" || ! -f /etc/bombsquad/disposable-vm ]]; then
+            echo "::error::detonate=all runs only on a disposable VM marked by /etc/bombsquad/disposable-vm. See docs/development.md#detonation-vm."
+            exit 2
+          fi
+
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Date the rules
+        id: rules
+        # The rules are those of the commit being run, so packages DataDog found after its
+        # commit date are ones the rules could not have been written for: the time split.
+        run: echo "cutoff=$(git show -s --format=%cs HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+
+      - name: Check where triage runs
+        # The API key must never be on the VM that runs malicious samples.
+        if: inputs.triage && inputs.detonate == 'all'
+        run: |
+          echo "::error::triage cannot run with detonate=all"
+          exit 2
+
+      - name: Install
+        run: uv sync --locked --python 3.12
+
+      - name: Install GuardDog
+        run: |
+          uv tool install --python 3.12 --exclude-newer "$GUARDDOG_DEPENDENCIES_AS_OF" \
+            "guarddog==$GUARDDOG_VERSION"
+          uv tool dir --bin >> "$GITHUB_PATH"
+
+      - name: List the dataset without downloading samples
+        id: dataset
+        env:
+          DATASET_COMMIT: ${{ inputs.dataset-commit }}
+        run: |
+          set -euo pipefail
+          if ! [[ "$DATASET_COMMIT" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::dataset-commit must be a full commit SHA"
+            exit 2
+          fi
+          mkdir -p data
+          git init -q data/dataset
+          cd data/dataset
+          git remote add origin https://github.com/DataDog/malicious-software-packages-dataset
+          git config remote.origin.promisor true
+          git config remote.origin.partialclonefilter blob:none
+          git fetch -q --depth=1 --filter=blob:none origin "$DATASET_COMMIT"
+          git ls-tree -r --name-only FETCH_HEAD -- samples/npm samples/pypi > ../listing.txt
+          echo "date=$(git show -s --format=%cs FETCH_HEAD)" >> "$GITHUB_OUTPUT"
+          wc -l < ../listing.txt
+
+      - name: Select samples
+        env:
+          PER_ECOSYSTEM: ${{ inputs.per-ecosystem }}
+          CUTOFF: ${{ steps.rules.outputs.cutoff }}
+          SEED: ${{ inputs.seed }}
+          LEAVE_OUT: ${{ inputs.leave-out }}
+        run: |
+          set -euo pipefail
+          if ! [[ "$SEED" =~ ^[0-9]+$ && "$LEAVE_OUT" =~ ^([0-9]+:[0-9]+(,[0-9]+:[0-9]+)*)?$ ]]; then
+            echo "::error::seed must be a number and leave-out SEED:COUNT pairs"
+            exit 2
+          fi
+          leave_out=()
+          for pair in ${LEAVE_OUT//,/ }; do leave_out+=(--exclude-selection "$pair"); done
+          uv run --locked python -m benchmark select --listing data/listing.txt \
+            --per-ecosystem "$PER_ECOSYSTEM" --cutoff "$CUTOFF" --seed "$SEED" \
+            "${leave_out[@]}" -o data/selected.json --paths data/paths.txt
+          uv run --locked python -m benchmark incidents --listing data/listing.txt \
+            --paths data/incident-paths.txt
+          cat data/incident-paths.txt >> data/paths.txt
+
+      - name: Fetch the selected samples
+        run: |
+          set -euo pipefail
+          cd data/dataset
+          sed 's|^|/|' ../paths.txt | git sparse-checkout set --no-cone --stdin
+          git checkout -q FETCH_HEAD
+
+      - name: Fetch the OpenSSF reports for the sampled names
+        # Report files only, never package content: the repository is listed without file
+        # contents, and only the reports in the sampled names' folders are checked out.
+        run: |
+          set -euo pipefail
+          read -r repo commit < <(uv run --locked python -c \
+            "from benchmark import openssf as o; print(o.REPO, o.COMMIT)" | tr -d '\r')
+          git init -q data/openssf
+          cd data/openssf
+          git remote add origin "https://github.com/$repo"
+          git config remote.origin.promisor true
+          git config remote.origin.partialclonefilter blob:none
+          git fetch -q --depth=1 --filter=blob:none origin "$commit"
+          git ls-tree -r --name-only FETCH_HEAD -- osv/malicious/npm osv/malicious/pypi \
+            > ../openssf-listing.txt
+          cd ../..
+          uv run --locked python -m benchmark openssf --listing data/openssf-listing.txt \
+            --selected data/selected.json --paths data/openssf-paths.txt
+          cd data/openssf
+          sed 's|^|/|' ../openssf-paths.txt | git sparse-checkout set --no-cone --stdin
+          git checkout -q FETCH_HEAD
+
+      - name: Fetch the pinned PyPI popularity list
+        # With the job's read-only token: unauthenticated GitHub API requests from shared
+        # runners hit the rate limit.
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          read -r repo commit file < <(uv run --locked python -c \
+            "from benchmark import benign as b; print(b.PYPI_LIST_REPO, b.PYPI_LIST_COMMIT, b.PYPI_LIST_FILE)" \
+            | tr -d '\r')
+          gh api -H "Accept: application/vnd.github.raw" \
+            "repos/$repo/contents/$file?ref=$commit" > data/top-pypi.json
+          wc -c < data/top-pypi.json
+
+      - name: Run both tools
+        env:
+          DATASET_COMMIT: ${{ inputs.dataset-commit }}
+          DATASET_DATE: ${{ steps.dataset.outputs.date }}
+          BENIGN_PER_ECOSYSTEM: ${{ inputs.benign-per-ecosystem }}
+          SEED: ${{ inputs.seed }}
+          LEAVE_OUT: ${{ inputs.leave-out }}
+          DETONATE: ${{ inputs.detonate }}
+          VERSION_PAIRS: ${{ inputs.version-pairs }}
+          TRIAGE: ${{ inputs.triage }}
+          # Only when triage was asked for. The harness takes it out of its environment
+          # once the client holds it, so no tool it starts inherits it.
+          ANTHROPIC_API_KEY: ${{ inputs.triage && secrets.ANTHROPIC_API_KEY || '' }}
+        run: |
+          set -euo pipefail
+          if ! [[ "$DETONATE" =~ ^(none|benign|all)$ ]]; then
+            echo "::error::detonate must be none, benign or all"
+            exit 2
+          fi
+          leave_out=()
+          for pair in ${LEAVE_OUT//,/ }; do leave_out+=(--exclude-selection "$pair"); done
+          pairs=()
+          if [[ "$VERSION_PAIRS" == "true" ]]; then pairs+=(--version-pairs); fi
+          triage=()
+          extra=()
+          if [[ "$TRIAGE" == "true" ]]; then triage+=(--triage); extra+=(--extra triage); fi
+          uv run --locked "${extra[@]}" python -m benchmark run --detonate "$DETONATE" \
+            --selected data/selected.json "${triage[@]}" \
+            --seed "$SEED" "${leave_out[@]}" "${pairs[@]}" \
+            --dataset data/dataset --dataset-commit "$DATASET_COMMIT" \
+            --dataset-date "$DATASET_DATE" --guarddog guarddog \
+            --guarddog-version "$GUARDDOG_VERSION" \
+            --benign-per-ecosystem "$BENIGN_PER_ECOSYSTEM" --as-of "$DATASET_DATE" \
+            --pypi-list data/top-pypi.json --openssf data/openssf \
+            --workers 4 -o data/results.jsonl
+
+      - name: Score
+        run: |
+          uv run --locked python -m benchmark score data/results.jsonl \
+            --json data/scores.json --markdown data/scores.md
+          cat data/scores.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Diff the named incident versions
+        # The versions OpenSSF reports confirm for ChainDrop and agent-framework, against
+        # the release before each, where this dataset commit has the sample.
+        env:
+          DATASET_COMMIT: ${{ inputs.dataset-commit }}
+        run: |
+          uv run --locked python -m benchmark incidents --listing data/listing.txt \
+            --dataset data/dataset --dataset-commit "$DATASET_COMMIT" \
+            -o data/incidents.json --markdown data/incidents.md
+          cat data/incidents.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Keep the results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: benchmark-results
+          path: |
+            data/selected.json
+            data/results.jsonl
+            data/scores.json
+            data/scores.md
+            data/incidents.json
+            data/incidents.md
+          if-no-files-found: ignore
+          retention-days: 90

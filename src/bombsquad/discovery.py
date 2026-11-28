@@ -3,6 +3,7 @@ run, and findings about the entry points themselves."""
 
 from __future__ import annotations
 
+import json
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -36,6 +37,13 @@ class Discovery:
     # Placeholders that stand in for GitHub Actions ${{ }} expressions while embedded code
     # is parsed, and the original text, which evidence shows.
     expressions: dict[str, str] = field(default_factory=dict)
+    # The folders being scanned, which bound the files an action may run.
+    roots: list[Path] = field(default_factory=list)
+
+    def root_of(self, path: Path) -> Path | None:
+        resolved = path.resolve()
+        inside = [r for r in self.roots if resolved.is_relative_to(r)]
+        return max(inside, key=lambda r: len(r.parts)) if inside else None
 
     def placeholder(self, original: str) -> str:
         """A word-safe stand-in for `original`, padded to the same length when possible so
@@ -57,14 +65,15 @@ def shell_join(words: list[str]) -> str:
     return " ".join(quote_word(w) for w in words)
 
 
-def target_path(base: Path, word: str) -> Path | None:
-    """A file named on a command line, if it exists inside `base`."""
+def target_path(base: Path, word: str, boundary: Path | None = None) -> Path | None:
+    """A file named on a command line, relative to `base`, if it exists inside
+    `boundary` (by default `base`)."""
     word = word.strip("'\"").rstrip(";&|)").lstrip("(")
     if not word or word.startswith("-") or "://" in word:
         return None
     candidate = (base / word).resolve()
     try:
-        candidate.relative_to(base.resolve())
+        candidate.relative_to((boundary or base).resolve())
     except ValueError:
         return None  # outside the package or repository
     if candidate.is_file() and candidate.suffix.lower() in LANGUAGE_BY_SUFFIX:
@@ -117,15 +126,56 @@ def run_files(words: list[str], depth: int = 0) -> list[str]:
     return out
 
 
+NODE_RUNNERS = frozenset({"node", "nodejs"})
+NODE_SUFFIXES = (".js", ".cjs", ".mjs")
+
+
+def node_target(base: Path, word: str) -> Path | None:
+    """The file `node <word>` runs when the word is not a file itself, as Node finds it:
+    the word with `.js`, `.cjs` or `.mjs` added, or for a directory its package.json
+    `main`, then its `index` file."""
+    word = word.strip("'\"").rstrip(";&|)").lstrip("(")
+    if not word or word.startswith("-"):
+        return None
+    for suffix in NODE_SUFFIXES:
+        found = target_path(base, word + suffix)
+        if found is not None:
+            return found
+    folder = base / word
+    if not folder.is_dir():
+        return None
+    try:
+        main = json.loads((folder / "package.json").read_text(encoding="utf-8")).get("main")
+    except (OSError, ValueError, AttributeError):
+        main = None
+    for candidate in ([main] if isinstance(main, str) and main else []) + ["index"]:
+        relative = f"{word.rstrip('/')}/{candidate}"
+        found = target_path(base, relative) or next(
+            (t for s in NODE_SUFFIXES if (t := target_path(base, relative + s))), None)
+        if found is not None:
+            return found
+    return None
+
+
 def find_targets(found: Discovery, entry: EntryPoint, command: str, base: Path, display,
                  language: str | None = None) -> None:
     """Make every file the command runs a target of the entry point."""
-    for word in (w for words in command_words(command) for w in run_files(words)):
-        target = target_path(base, word)
-        if target is None:
-            continue
-        shown = display(target)
-        if shown not in entry.targets:
-            entry.targets.append(shown)
-        found.targets.append(Target(target, language or LANGUAGE_BY_SUFFIX[
-            target.suffix.lower()], entry))
+    for words in command_words(command):
+        files = run_files(words)
+        node = bool(words) and program_name(words[0]) in NODE_RUNNERS
+        for index, word in enumerate(files):
+            target = target_path(base, word)
+            if target is None and node and index > 0:
+                target = node_target(base, word)
+            _add_target(found, entry, target, display, language)
+
+
+def _add_target(found: Discovery, entry: EntryPoint, target: Path | None, display,
+                language: str | None) -> None:
+    if target is None:
+        return
+    shown = display(target)
+    if shown not in entry.targets:
+        entry.targets.append(shown)
+    found.targets.append(Target(target, language or LANGUAGE_BY_SUFFIX[
+        target.suffix.lower()], entry))
