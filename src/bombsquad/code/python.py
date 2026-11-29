@@ -78,6 +78,9 @@ class _Analysis(ast.NodeVisitor):
         self.aliases: dict[str, str] = {}
         self.seen: set[tuple[str, int, int]] = set()
         self.defined: set[str] = set()  # functions and classes the file defines itself
+        # Names given an object a network module made: `s = socket.socket()` maps `s` to
+        # `socket.socket`, so `s.connect(...)` reads as `socket.socket.connect`.
+        self.network_objects: dict[str, str] = {}
         self.paths: dict[str, str] = {}  # variable -> path; "" is the file's own folder
         self.opened: dict[str, str] = {}  # file object variable -> path
         self.env_holders: set[str] = set()  # variables holding os.environ, whole or in a value
@@ -251,8 +254,29 @@ class _Analysis(ast.NodeVisitor):
             node = node.value
         if not isinstance(node, ast.Name):
             return None
-        head = self.aliases.get(node.id, node.id)
+        head = self.aliases.get(node.id) or self.network_objects.get(node.id, node.id)
         return ".".join([head, *reversed(parts)])
+
+    def network_object(self, target: ast.AST | None, value: ast.AST | None) -> None:
+        if not (isinstance(target, ast.Name) and isinstance(value, ast.Call)):
+            return
+        name = self.dotted(value.func) or ""
+        if any(name.startswith(candidate + ".") for candidate in NETWORK_MODULES):
+            self.network_objects[target.id] = name
+
+    def visit_Assign(self, node: ast.Assign) -> None:
+        self.generic_visit(node)
+        for target in node.targets:
+            self.network_object(target, node.value)
+
+    def visit_With(self, node: ast.With) -> None:
+        for item in node.items:
+            self.visit(item.context_expr)
+            self.network_object(item.optional_vars, item.context_expr)
+        for statement in node.body:
+            self.visit(statement)
+
+    visit_AsyncWith = visit_With
 
     def is_environ(self, node: ast.AST) -> bool:
         """os.environ, or a whole copy of it: dict(os.environ), os.environ.copy(),
