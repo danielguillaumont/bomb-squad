@@ -21,7 +21,9 @@ on:
       leave-out:
         description: >-
           Selections of earlier runs to leave out, as SEED:COUNT pairs separated by commas
-          (2026:200,2026:5 for a held-out sample). Exact only on the same dataset commit.
+          (2026:200,2026:5 for a held-out sample). +SEED:COUNT is a selection that itself
+          left out the pairs before it (2026:200,2026:5,+2027:200 after the seed 2027 run).
+          Exact only on the same dataset commit.
         default: ""
       version-pairs:
         description: >-
@@ -133,7 +135,7 @@ jobs:
           LEAVE_OUT: ${{ inputs.leave-out }}
         run: |
           set -euo pipefail
-          if ! [[ "$SEED" =~ ^[0-9]+$ && "$LEAVE_OUT" =~ ^([0-9]+:[0-9]+(,[0-9]+:[0-9]+)*)?$ ]]; then
+          if ! [[ "$SEED" =~ ^[0-9]+$ && "$LEAVE_OUT" =~ ^(\+?[0-9]+:[0-9]+(,\+?[0-9]+:[0-9]+)*)?$ ]]; then
             echo "::error::seed must be a number and leave-out SEED:COUNT pairs"
             exit 2
           fi

@@ -19,6 +19,7 @@ from datetime import UTC, date, datetime
 
 import pytest
 
+from benchmark import __main__ as bench
 from benchmark import benign, incidents, samples, score, tools
 from benchmark.__main__ import main as bench_main
 from bombsquad.archive import ArchiveError, unpack
@@ -356,6 +357,31 @@ def test_held_out_selection_leaves_out_earlier_packages(tmp_path):
     with pytest.raises(SystemExit):
         bench_main(["select", "--listing", str(path), "--cutoff", "2026-11-27", "-o", str(out),
                     "--exclude-selection", "2026"])
+
+
+def test_a_held_out_selection_is_left_out_as_it_was_made(tmp_path):
+    listing = [f"samples/npm/malicious_intent/p{i}/1.0.0/2024-01-01-p{i}-v1.0.0.zip"
+               for i in range(60)]
+    parsed = samples.parse_listing(listing)
+    first = samples.chosen_names(parsed, 10, 2026)
+    held = {(s.ecosystem, s.name) for s in samples.select(parsed, 10, 2027,
+                                                          date(2026, 11, 27), first)}
+    assert held != samples.chosen_names(parsed, 10, 2027)  # recomputed alone, it differs
+    path = tmp_path / "listing.txt"
+    path.write_text("\n".join(listing) + "\n", encoding="utf-8")
+    out = tmp_path / "selected.json"
+    assert bench_main(["select", "--listing", str(path), "--per-ecosystem", "10", "--seed",
+                       "2028", "--cutoff", "2026-11-27", "-o", str(out),
+                       "--exclude-selection", "2026:10", "--exclude-selection", "+2027:10"]) == 0
+    document = json.loads(out.read_text(encoding="utf-8"))
+    assert document["excluded"]["packages"] == len(first | held) == 20
+    assert not {(s["ecosystem"], s["name"]) for s in document["samples"]} & (first | held)
+    names = [f"n{i}" for i in range(40)]
+    used = frozenset(benign.sample_names(names, 40, 10, 2026, "npm"))
+    fresh = frozenset(benign.sample_names(names, 40, 10, 2027, "npm", used))
+    left = bench._left_out(["2026:10", "+2027:10"], lambda count, seed, left: frozenset(
+        benign.sample_names(names, 40, count, seed, "npm", left)))
+    assert left == used | fresh
 
 
 def test_rates_are_shown_from_their_counts():
