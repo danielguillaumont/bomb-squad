@@ -1,72 +1,66 @@
-# BOMB SQUAD
+# Bomb Squad
 
 **Find what runs before anyone chooses to run it.**
 
-Bomb Squad reviews third-party code before it runs. Version 2 is being built step by step ([roadmap](docs/roadmap.md)).
+[![CI](https://github.com/danielguillaumont/bomb-squad/actions/workflows/ci.yml/badge.svg)](https://github.com/danielguillaumont/bomb-squad/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/danielguillaumont/bomb-squad)](https://github.com/danielguillaumont/bomb-squad/releases/latest)
+![Python 3.12](https://img.shields.io/badge/python-3.12-blue)
 
-It first lists the **entry points**: code that runs without anyone choosing to run it. Today that covers npm install hooks; in a published package, the modules a program loads; Python's `.pth` files, `setup.py`, in-tree build backends, `sitecustomize` and `conftest.py`; GitHub Actions workflows and actions; VS Code tasks that run when a folder opens; dev container lifecycle commands; husky, lefthook and pre-commit hooks; and AI coding agents' instruction files, hooks, MCP servers and settings. It then reads the code each entry point reaches and reports what that code could do, with the exact source, how it was reached, and what the analysis could not see. **It never runs anything it scans.**
+Most supply-chain attacks don't wait for you to run anything. `npm install` runs a package's `postinstall` script, `pip install` runs its `setup.py`, and importing a package runs its top-level code. CI runs its workflows, and an AI coding agent follows its instruction files and starts its MCP servers.
+
+Bomb Squad finds that code before it runs. It follows what each entry point reaches, and it reports what the code could do: read credentials, collect the environment, reach the network, start programs, or decode and run hidden code. Each report gives the exact source line and the path that gets there. **It never runs anything it scans.**
+
+[**Explainer site**](https://danielguillaumont.github.io/bomb-squad/) · [How accurate it is](#how-accurate-it-is) · [Methodology](docs/methodology.md) · [Benchmark write-up](docs/research/guarddog-benchmark.md) · [Threat model](docs/threat-model.md)
+
+## What it does
+
+- **`scan`** lists the entry points in a package, repository or pasted command. It reads the code each one reaches, in JavaScript and TypeScript, Python, shell and PowerShell, and reports what that code could do. Output is text, JSON or SARIF.
+- **`diff`** downloads two versions from npm or PyPI and reports what the update newly gains. It verifies both downloads against the registry's hash, and it can also compare the published package with its GitHub source.
+- **`gate`** runs as a GitHub Action on pull requests. It reports what the pull request newly runs, including what each dependency or action update gains.
+- **`detonate`** installs a package in a throwaway container with fake credentials and a network that reaches only a local sink. It then compares what the package did with what the static scan predicted. Its gaps become new static rules.
+
+## How it works
+
+```mermaid
+flowchart LR
+    A["Package, repository,<br/>update or pull request"] --> B["Find entry points<br/>install hooks, setup.py, main module,<br/>workflows, git hooks, agent configs"]
+    B --> C["Follow the code they reach<br/>parsed with tree-sitter, ast and<br/>PowerShell's parser, never run"]
+    C --> D["Rules<br/>credentials, environment, network,<br/>processes, decode-and-run, obfuscation"]
+    D --> E["Findings<br/>level, source line, the path<br/>from the entry point, limits"]
+    E -.-> F["Sandbox detonation<br/>what it really did"]
+    F -.->|"gaps become rules"| D
+```
+
+## Example
+
+A harmless demo package whose `postinstall` script serialises the environment and the host name and passes them to a module that makes an HTTPS request. This is real output, trimmed:
 
 ```text
-$ bombsquad scan demo-package
-Runs without being asked (1 entry point)
-  demo-package/package.json:5  postinstall script
+$ bombsquad scan demo-package --package
+Runs without being asked (2 entry points)
+  demo-package/package.json:6  postinstall script
       runs on: npm install, including when installed as a dependency
       runs: node scripts/setup.js
       reaches: demo-package/scripts/setup.js
       reaches: demo-package/scripts/send.js
+  demo-package/package.json:1  main module
+      runs on: require or import of the package
+      reaches: demo-package/index.js
 
 demo-package/package.json
-  5:5  high    BS-EX-001  Collects secrets and can send them out
-      node scripts/setup.js
-      via: runs on npm install, including when installed as a dependency: postinstall script in demo-package/package.json:5
-      via: collects: collects all environment variables at demo-package/scripts/setup.js:2 (JSON.stringify(process.env))
-      via: network: opens network connections at demo-package/scripts/send.js:1 (require("https"))
+  6:5  high    BS-EX-001  Collects secrets and can send them out
+      via: runs on npm install, including when installed as a dependency: postinstall script in demo-package/package.json:6
+      via: collects: collects all environment variables at demo-package/scripts/setup.js:2 (JSON.stringify({ env: process.env, host: os.hostname() }))
+      via: network: opens network connections at demo-package/scripts/send.js:1 (require('https'))
+  6:5  high    BS-RC-001  Sends who and where it runs
+      via: collects: reads who and where it runs at demo-package/scripts/setup.js:2 (os.hostname())
   ...
+5 findings (2 high, 2 review, 1 info) in 4 of 4 files (4 read).
+Static analysis only: nothing in the input was run, imported or installed.
+No findings does not mean safe.
 ```
 
-## What it finds
-
-47 rules, listed by `bombsquad rules`.
-
-**In GitHub Actions**, a deliberately narrow set of trust-boundary rules (zizmor is the reference for a full audit):
-
-- `pull_request_target`, `workflow_run` or `issue_comment` workflows that check out the pull request's code;
-- issue titles, comment bodies, branch names and other attacker-controlled text expanded into `run:` or `github-script`;
-- secrets sent to the network from a step, the shape of the GhostAction workflows;
-- `write-all` or missing token permissions, `id-token: write`, and self-hosted runners;
-- third-party actions, reusable workflows, images and hook repositories referenced by a tag or branch instead of a commit SHA.
-
-**In editor and hook configuration:** VS Code tasks that run when the folder opens, dev container commands that run on the host, and git hooks, with their commands analysed like any other entry point.
-
-**In AI coding agents' files** (`AGENTS.md`, `CLAUDE.md`, Copilot and Cursor rules, skills, slash commands, `.claude/settings.json`, `.mcp.json` and other MCP configs):
-
-- instructions to skip confirmation, to hide actions from the user or ignore other instructions, to read credentials, or to fetch from or send to a URL, with stronger findings when they hide in an HTML comment or invisible Unicode tags;
-- the code blocks in those files, analysed like any other code;
-- hooks, status lines, credential helpers and `` !`command` `` lines that run shell commands on agent events;
-- settings that approve tool calls, shell commands, MCP servers or automatic tasks in advance, redirect the agent's API traffic, or make programs load code through `NODE_OPTIONS`, `LD_PRELOAD` and similar;
-- MCP servers launched through `npx`, `uvx` or `docker run` without a pinned version, and the archived reference servers.
-
-**In code an entry point reaches** (JavaScript and TypeScript, Python, shell, and code embedded with `node -e`, `python -c`, `sh -c` or a PowerShell command line, including workflow `run:` steps):
-
-- network access, and downloads piped into a shell;
-- credential files and token variables (`~/.npmrc`, `~/.aws/credentials`, `GITHUB_TOKEN`), and code that collects the whole environment;
-- both of those reachable from one entry point, reported once at the entry point as **BS-EX-001**;
-- code that sends who and where it runs: shell that gives a network tool `$(whoami)` or `$(hostname)`, or JavaScript or Python that reads `os.hostname()` or `getpass.getuser()` and reaches the network, as **BS-RC-001**;
-- text evaluated as code, and decoded data that is then run;
-- packed or obfuscated code, and other programs started.
-
-**In any text file:** invisible or direction-changing Unicode (Trojan Source and similar), and code hidden after a long run of whitespace.
-
-**In PowerShell**, wherever it is (the language of most paste-and-run attacks, read with PowerShell's own parser):
-
-- deletion, registry and autostart writes, accounts, scheduled tasks and services;
-- Defender settings and exclusions, and AMSI or script-logging tampering;
-- downloads, and downloads that are run, including through a variable;
-- `Invoke-Expression`, script blocks, compiled C#, assemblies and modules loaded from a path;
-- `-EncodedCommand`, `-Command` text and base64 literals, decoded and analysed;
-- names assembled from string literals, aliases, native tools, and en and em dashes in place of `-`.
-
-Every finding carries its source location, the evidence, how it was reached and what the analysis could not see. **No findings does not mean safe.**
+Findings describe what the code can do, not a verdict on whether it is malicious.
 
 ## How accurate it is
 
@@ -82,6 +76,15 @@ Measured against GuardDog 3.2.0 on the same packages, in a held-out run on 2026-
 GuardDog finds more. Bomb Squad reports what runs on install or when the package is loaded, and the code that reaches. It flags none of the 51 npm and 14 PyPI samples where it found no entry point; GuardDog labels 37 and 8 of them. The tools also miss different packages: either one finds 71.0% (142/200) on npm and 91.5% (183/200) on PyPI. 66 of the PyPI samples share one pattern from early 2023 that both tools catch at their highest level. Without them, Bomb Squad finds 56.0% (75/134) at review or high, and GuardDog 75.4% (101/134).
 
 The sample is held out by package, not by campaign: the same PyPI pattern was in the development sample, which shaped the rules. The dataset was mostly found by GuardDog, and there is no after-cutoff measure yet. A first held-out run on 2026-11-27, with older rules and another sample, is in the [write-up](docs/research/guarddog-benchmark.md) with the full tables, where Bomb Squad loses, its false positives checked by hand, and the pins.
+
+## Design choices
+
+- **Parse, never execute.** Static engines only parse their input. Even PowerShell is parsed in a separate process with `using` statements blanked, because the parser opens the files they name ([threat model](docs/threat-model.md)).
+- **Reachability, not grep.** A finding counts at full level only when an entry point that really runs reaches it. A published package's workflows and git hooks are listed at info, because installing it doesn't run them.
+- **Capabilities, not verdicts.** Every finding names what was matched, where, how it was reached and what the analysis could not see.
+- **Measured honestly.** Accuracy comes from a benchmark against GuardDog on the same packages, run on CI. It uses a held-out sample whose protocol was recorded before it ran, and it publishes where Bomb Squad loses.
+- **Closing the loop.** Detonating malicious samples in a disposable Azure VM showed which behaviour the static rules missed. Rules written from those gaps raised recall on the development sample, and the held-out sample then measured the result.
+- **Human review stays in charge.** The daily watch records reviews in an append-only, hash-chained flag log. Optional LLM triage can reorder findings but never drop one.
 
 ## Use it
 
@@ -138,6 +141,50 @@ jobs:
 ```
 
 It writes the report to the job summary and outputs the paths of Markdown, JSON and SARIF files. [`gate.yml`](.github/workflows/gate.yml) shows how to post the Markdown as a comment from a separate job, the only one with write access.
+
+## What it finds
+
+49 rules, listed by `bombsquad rules`.
+
+**In GitHub Actions**, a deliberately narrow set of trust-boundary rules (zizmor is the reference for a full audit):
+
+- `pull_request_target`, `workflow_run` or `issue_comment` workflows that check out the pull request's code;
+- issue titles, comment bodies, branch names and other attacker-controlled text expanded into `run:` or `github-script`;
+- secrets sent to the network from a step, the shape of the GhostAction workflows;
+- `write-all` or missing token permissions, `id-token: write`, and self-hosted runners;
+- third-party actions, reusable workflows, images and hook repositories referenced by a tag or branch instead of a commit SHA.
+
+**In editor and hook configuration:** VS Code tasks that run when the folder opens, dev container commands that run on the host, and git hooks, with their commands analysed like any other entry point.
+
+**In AI coding agents' files** (`AGENTS.md`, `CLAUDE.md`, Copilot and Cursor rules, skills, slash commands, `.claude/settings.json`, `.mcp.json` and other MCP configs):
+
+- instructions to skip confirmation, to hide actions from the user or ignore other instructions, to read credentials, or to fetch from or send to a URL, with stronger findings when they hide in an HTML comment or invisible Unicode tags;
+- the code blocks in those files, analysed like any other code;
+- hooks, status lines, credential helpers and `` !`command` `` lines that run shell commands on agent events;
+- settings that approve tool calls, shell commands, MCP servers or automatic tasks in advance, redirect the agent's API traffic, or make programs load code through `NODE_OPTIONS`, `LD_PRELOAD` and similar;
+- MCP servers launched through `npx`, `uvx` or `docker run` without a pinned version, and the archived reference servers.
+
+**In code an entry point reaches** (JavaScript and TypeScript, Python, shell, and code embedded with `node -e`, `python -c`, `sh -c` or a PowerShell command line, including workflow `run:` steps):
+
+- network access, and downloads piped into a shell;
+- credential files and token variables (`~/.npmrc`, `~/.aws/credentials`, `GITHUB_TOKEN`), and code that collects the whole environment;
+- both of those reachable from one entry point, reported once at the entry point as **BS-EX-001**;
+- code that sends who and where it runs: shell that gives a network tool `$(whoami)` or `$(hostname)`, or JavaScript or Python that reads `os.hostname()` or `getpass.getuser()` and reaches the network, as **BS-RC-001**;
+- text evaluated as code, and decoded data that is then run;
+- packed or obfuscated code, and other programs started.
+
+**In any text file:** invisible or direction-changing Unicode (Trojan Source and similar), and code hidden after a long run of whitespace.
+
+**In PowerShell**, wherever it is (the language of most paste-and-run attacks, read with PowerShell's own parser):
+
+- deletion, registry and autostart writes, accounts, scheduled tasks and services;
+- Defender settings and exclusions, and AMSI or script-logging tampering;
+- downloads, and downloads that are run, including through a variable;
+- `Invoke-Expression`, script blocks, compiled C#, assemblies and modules loaded from a path;
+- `-EncodedCommand`, `-Command` text and base64 literals, decoded and analysed;
+- names assembled from string literals, aliases, native tools, and en and em dashes in place of `-`.
+
+Every finding carries its source location, the evidence, how it was reached and what the analysis could not see. **No findings does not mean safe.**
 
 ## How it stays safe
 

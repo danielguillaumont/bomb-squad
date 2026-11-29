@@ -1,0 +1,127 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Bomb Squad</title>
+<meta name="description" content="Bomb Squad finds the code that runs before anyone chooses to run it, in packages, repositories, workflows and AI agent configs, without executing it.">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'">
+<link rel="stylesheet" href="style.css">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Ccircle cx='14' cy='18' r='11' fill='%23e5484d'/%3E%3Cpath d='M21 9l5-5' stroke='%23f5a524' stroke-width='3' stroke-linecap='round'/%3E%3C/svg%3E">
+</head>
+<body>
+<header class="wrap hero">
+  <p class="eyebrow">Pre-execution review for third-party code</p>
+  <h1>Bomb Squad</h1>
+  <p class="lead">Find what runs before anyone chooses to run it.</p>
+  <p>Installing a package, importing it, opening a repository in an editor or letting an AI agent read its config can all run someone else's code. Bomb Squad finds that code, follows what it reaches and reports what it could do. It never runs what it scans.</p>
+  <p class="actions">
+    <a class="button" href="https://github.com/danielguillaumont/bomb-squad">View on GitHub</a>
+    <a class="button ghost" href="https://github.com/danielguillaumont/bomb-squad/releases/latest">Latest release</a>
+  </p>
+</header>
+
+<main>
+<section class="wrap">
+  <h2>The problem</h2>
+  <div class="grid">
+    <div class="card"><h3><code>npm install</code></h3><p>runs <code>preinstall</code> and <code>postinstall</code> scripts, including those of every dependency.</p></div>
+    <div class="card"><h3><code>pip install</code></h3><p>runs <code>setup.py</code> or an in-tree build backend, and <code>.pth</code> files run at every Python start.</p></div>
+    <div class="card"><h3><code>import</code> / <code>require</code></h3><p>runs a package's top-level code, and the functions it calls, as soon as it loads.</p></div>
+    <div class="card"><h3>CI, editors, agents</h3><p>run workflows, folder-open tasks, git hooks, agent hooks and MCP servers, with the tokens on the machine.</p></div>
+  </div>
+</section>
+
+<section class="wrap">
+  <h2>How it works</h2>
+  <figure class="diagram" aria-label="Input goes to entry points, then reached code, then rules, then findings. Sandbox detonation feeds gaps back into the rules.">
+    <svg viewBox="0 0 900 230" role="img">
+      <defs><marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" class="arrowhead"/></marker></defs>
+      <g class="box"><rect x="10" y="20" width="150" height="90" rx="10"/><text x="85" y="55">Package, repo,</text><text x="85" y="75">update or PR</text></g>
+      <g class="box"><rect x="190" y="20" width="160" height="90" rx="10"/><text x="270" y="50" class="strong">Entry points</text><text x="270" y="72">install hooks, setup.py,</text><text x="270" y="90">main module, workflows</text></g>
+      <g class="box"><rect x="380" y="20" width="160" height="90" rx="10"/><text x="460" y="50" class="strong">Reached code</text><text x="460" y="72">parsed with tree-sitter,</text><text x="460" y="90">ast, PowerShell's parser</text></g>
+      <g class="box"><rect x="570" y="20" width="150" height="90" rx="10"/><text x="645" y="50" class="strong">Rules</text><text x="645" y="72">secrets, network,</text><text x="645" y="90">processes, decoding</text></g>
+      <g class="box accent"><rect x="750" y="20" width="140" height="90" rx="10"/><text x="820" y="50" class="strong">Findings</text><text x="820" y="72">source line, path,</text><text x="820" y="90">what it can't see</text></g>
+      <g class="box dashed"><rect x="460" y="150" width="280" height="62" rx="10"/><text x="600" y="177" class="strong">Sandbox detonation</text><text x="600" y="198">what the package really did</text></g>
+      <path d="M160 65H186M350 65H376M540 65H566M720 65H746" class="line" marker-end="url(#arrow)"/>
+      <path d="M820 110V181H744" class="line dash" marker-end="url(#arrow)"/>
+      <path d="M460 181H420V130Q420 118 432 118H630V114" class="line dash" marker-end="url(#arrow)"/>
+      <text x="350" y="172" class="note">gaps become rules</text>
+    </svg>
+  </figure>
+  <ol class="steps">
+    <li><strong>Find entry points:</strong> code that runs without anyone choosing to run it, each with its trigger.</li>
+    <li><strong>Follow what they reach:</strong> relative imports, scripts a hook runs, code embedded in <code>node -e</code> or <code>python -c</code>, and decoded command lines.</li>
+    <li><strong>Report capabilities:</strong> reading credentials, collecting the environment, network access, starting programs, decoding and running code, hidden Unicode.</li>
+    <li><strong>Check against reality:</strong> detonation in a throwaway container shows what static rules missed, and those gaps become new rules.</li>
+  </ol>
+</section>
+
+<section class="wrap">
+  <h2>What a report looks like</h2>
+  <p>A harmless demo package whose <code>postinstall</code> script serialises the environment and host name and passes them to an HTTPS request. Real output, trimmed:</p>
+<pre><code>$ bombsquad scan demo-package --package
+Runs without being asked (2 entry points)
+  demo-package/package.json:6  postinstall script
+      runs on: npm install, including when installed as a dependency
+      reaches: demo-package/scripts/setup.js
+      reaches: demo-package/scripts/send.js
+
+demo-package/package.json
+  6:5  <span class="high">high</span>    BS-EX-001  Collects secrets and can send them out
+      via: collects: collects all environment variables at scripts/setup.js:2
+      via: network: opens network connections at scripts/send.js:1
+  6:5  <span class="high">high</span>    BS-RC-001  Sends who and where it runs
+      via: collects: reads who and where it runs at scripts/setup.js:2 (os.hostname())
+  ...
+5 findings (2 high, 2 review, 1 info) in 4 of 4 files (4 read).
+Static analysis only: nothing in the input was run, imported or installed.
+No findings does not mean safe.</code></pre>
+  <p class="muted">Findings are what the code can do, not a verdict that it is malicious.</p>
+</section>
+
+<section class="wrap">
+  <h2>How accurate it is</h2>
+  <p>A held-out benchmark against GuardDog 3.2.0 on the same packages, run on GitHub Actions on 2026-11-29 (<a href="https://github.com/danielguillaumont/bomb-squad/actions/runs/46211970976">run 46211970976</a>). Its protocol was recorded before it ran. The samples were 200 npm and 200 PyPI malicious samples from the DataDog dataset at commit <code>72c723be5470</code>, plus 200 npm and 199 PyPI popular releases. None of them was used while the rules were written.</p>
+  <div class="table">
+  <table>
+    <thead><tr><th></th><th>Malicious found<br>Bomb Squad</th><th>Malicious found<br>GuardDog</th><th>Popular flagged<br>Bomb Squad</th><th>Popular flagged<br>GuardDog</th></tr></thead>
+    <tbody>
+      <tr><th>npm</th><td>72/200</td><td>129/200</td><td>2/200</td><td>2/200</td></tr>
+      <tr><th>PyPI</th><td>141/200</td><td>167/200</td><td>19/199</td><td>30/199</td></tr>
+    </tbody>
+  </table>
+  </div>
+  <p>The table counts a review or high finding for Bomb Squad, and the suspicious or high-risk label for GuardDog. <strong>GuardDog finds more.</strong> Bomb Squad flags fewer popular PyPI releases. The two tools miss different packages: together they find 142/200 on npm and 183/200 on PyPI. The dataset was mostly found by GuardDog, and the sample is held out by package, not by campaign. The <a href="https://github.com/danielguillaumont/bomb-squad/blob/main/docs/research/guarddog-benchmark.md">write-up</a> has every table, where Bomb Squad loses, and each false positive at high, checked by hand.</p>
+</section>
+
+<section class="wrap">
+  <h2>Design choices</h2>
+  <div class="grid">
+    <div class="card"><h3>Parse, never execute</h3><p>Static engines only parse their input. PowerShell is parsed in a separate process with <code>using</code> statements blanked, because the parser opens the files they name.</p></div>
+    <div class="card"><h3>Reachability</h3><p>A finding keeps its level only when an entry point that really runs reaches it. A published package's workflows and hooks are listed at info.</p></div>
+    <div class="card"><h3>Honest numbers</h3><p>Every figure comes from a pinned, dated run, with its denominator and GuardDog on the same packages. Where Bomb Squad loses is published too.</p></div>
+    <div class="card"><h3>Humans decide</h3><p>Reviews go in an append-only, hash-chained flag log. Optional LLM triage can reorder findings but never drop one.</p></div>
+  </div>
+</section>
+
+<section class="wrap">
+  <h2>Try it</h2>
+<pre><code>uv tool install git+https://github.com/danielguillaumont/bomb-squad@v2.1.0
+bombsquad scan ./some-package
+bombsquad diff npm:some-package@1.4.2..1.4.3    # what an update newly gains
+bombsquad scan . --format sarif -o bombsquad.sarif --fail-on high</code></pre>
+  <p>Python 3.12. It also runs as a GitHub Action that reports what a pull request newly runs. See the <a href="https://github.com/danielguillaumont/bomb-squad#use-it">README</a>.</p>
+</section>
+
+<section class="wrap limits">
+  <h2>What it cannot see</h2>
+  <p>Code fetched or decoded only at run time, payloads gated on time or environment, and behaviour that appears only when the code runs. <strong>No findings does not mean safe.</strong></p>
+</section>
+</main>
+
+<footer class="wrap">
+  <p>Bomb Squad 2.1.0 · <a href="https://github.com/danielguillaumont/bomb-squad/blob/main/docs/methodology.md">Methodology</a> · <a href="https://github.com/danielguillaumont/bomb-squad/blob/main/docs/threat-model.md">Threat model</a> · <a href="https://github.com/danielguillaumont/bomb-squad/blob/main/docs/research/guarddog-benchmark.md">Benchmark</a></p>
+</footer>
+</body>
+</html>
