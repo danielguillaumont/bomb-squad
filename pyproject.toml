@@ -3,6 +3,8 @@ name = "bombsquad"
 version = "2.1.0"
 description = "Find what runs before anyone chooses to run it: pre-execution review for third-party code."
 readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
 authors = [
     { name = "danielguillaumont", email = "181521129+danielguillaumont@users.noreply.github.com" }
 ]

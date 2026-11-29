@@ -5,6 +5,7 @@
 [![CI](https://github.com/danielguillaumont/bomb-squad/actions/workflows/ci.yml/badge.svg)](https://github.com/danielguillaumont/bomb-squad/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/danielguillaumont/bomb-squad)](https://github.com/danielguillaumont/bomb-squad/releases/latest)
 ![Python 3.12](https://img.shields.io/badge/python-3.12-blue)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
 Most supply-chain attacks don't wait for you to run anything. `npm install` runs a package's `postinstall` script, `pip install` runs its `setup.py`, and importing a package runs its top-level code. CI runs its workflows, and an AI coding agent follows its instruction files and starts its MCP servers.
 
