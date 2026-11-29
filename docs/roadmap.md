@@ -201,7 +201,9 @@ General SAST, SCA and secrets scanning are well served (Semgrep/Opengrep, CodeQL
 
 **Development runs:** six runs on a branch found faults in the harness and in Bomb Squad, fixed in one pull request before any figure was used. Among them: GuardDog was scored by any matched rule instead of its risk label, crashes were scored as clean scans, and repository files inside published packages were scored as if installing ran them. Rules changed after seeing those runs' rule counts on the retrospective set. The [write-up](research/guarddog-benchmark.md#development-runs) lists them.
 
-**Measured:** [the write-up](research/guarddog-benchmark.md), from two Actions runs on `main` (2026-11-27). Run 46066816294 is the development sample, which shaped the rules. Run 46075004726 is the held-out sample: seed 2027, leaving out the development runs' packages, under a protocol fixed before it ran. The README's accuracy figures are from the held-out run. The write-up includes where Bomb Squad loses in both.
+**Measured:** [the write-up](research/guarddog-benchmark.md), from two Actions runs on `main` (2026-11-27). Run 46066816294 is the development sample, which shaped the rules. Run 46075004726 is the held-out sample: seed 2027, leaving out the development runs' packages, under a protocol fixed before it ran. The write-up includes where Bomb Squad loses in both.
+
+**Measured:** a second held-out sample, run 46211970976 on `main` (2026-11-29): seed 2028, leaving out the development and first held-out packages, under a protocol recorded before it ran (pull request 66), after the rule changes that detonation gaps led to. The README's accuracy figures are from it.
 
 **Measured:** consecutive version pairs for the diff engine, behind the workflow's `version-pairs` input: each benign release diffed against the one before it. Run 46090723283 (2026-11-28) gives the false alarms per 1,000 updates in [the write-up](research/guarddog-benchmark.md#updates).
 
