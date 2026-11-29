@@ -80,13 +80,14 @@ def select(samples: list[Sample], per_ecosystem: int, seed: int, cutoff: date,
             for s in sorted(chosen.values(), key=lambda s: s.path)]
 
 
-def chosen_names(samples: list[Sample], per_ecosystem: int, seed: int
+def chosen_names(samples: list[Sample], per_ecosystem: int, seed: int,
+                 exclude: frozenset[tuple[str, str]] = frozenset()
                  ) -> frozenset[tuple[str, str]]:
     """The (ecosystem, name) pairs `select` takes for the retrospective set with this seed
     and count. Recomputed from the listing, so exact only for the dataset commit the
     earlier selection used."""
     return frozenset((s.ecosystem, s.name) for s in select(samples, per_ecosystem, seed,
-                                                           date.max))
+                                                           date.max, exclude))
 
 
 def _shallowest(root: Path, names: tuple[str, ...]) -> Path | None:
