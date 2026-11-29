@@ -348,6 +348,7 @@ Detection rates come only from the benchmark below. Every figure states its coun
   - It is held out by package, not by campaign: near-identical packages of one campaign can fall on both sides.
   - It is less in-sample than the retrospective set, not a replacement for the time split.
   - The protocol is fixed before it runs: one run on `main` at seed 2027, leaving out `2026:200,2026:5`, its figures published whatever they are, and no rule changed after seeing them reported as held-out again.
+  - The second held-out sample follows the same protocol, fixed before it runs: one run on `main` after pull request 65, at seed 2028, leaving out `2026:200,2026:5,+2027:200`, with the workflow's default inputs (version pairs on, no detonation). Its figures are published whatever they are, and no rule is changed after seeing them while they are reported as held-out.
 - **Detectors:**
   - Bomb Squad runs `scan --package`, as `bombsquad diff` scans a release, and flags a package with a high finding, or, as a second detector, with a review or high finding. Output without a result, such as a crash, counts as an error.
   - GuardDog 3.2.0, with its dependencies as of 2026-11-20, at three thresholds: its risk label `high_risk`, its label `suspicious` or `high_risk`, and any matched rule (the criterion of its exit code). GuardDog 3 labels a package from a 0–10 risk score that pairs capabilities with threat indicators.
