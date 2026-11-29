@@ -351,11 +351,13 @@ def test_this_repository_follows_its_own_rules():
     assert {e.kind for e in report.entry_points} == {
         "workflow job test", "workflow job code-scanning", "workflow job actionlint",
         "workflow job review", "workflow job comment", "composite action",
-        "workflow job benchmark", "workflow job detonate"}
-    # One reviewed exception: the benchmark detonates live samples only on a disposable
-    # self-hosted VM (docs/development.md#detonation-vm), and says so.
-    [finding] = report.findings
-    assert finding.rule.id == "BS-GHA-005" and finding.path.endswith("benchmark.yml")
+        "workflow job benchmark", "workflow job detonate", "workflow job build",
+        "workflow job deploy"}
+    # Two reviewed exceptions: the benchmark detonates live samples only on a disposable
+    # self-hosted VM (docs/development.md#detonation-vm), and says so; and the site's
+    # deploy job needs id-token: write for actions/deploy-pages, in that job alone.
+    found = sorted((f.rule.id, f.path.rsplit("/", 1)[-1]) for f in report.findings)
+    assert found == [("BS-GHA-004", "pages.yml"), ("BS-GHA-005", "benchmark.yml")]
 
 
 # GitHub Actions: run steps and the files they run ----------------------------------------
