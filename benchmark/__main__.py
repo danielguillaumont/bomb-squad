@@ -40,23 +40,35 @@ def _powershell() -> str:
     return tools.version(executable) or executable
 
 
-def _exclusions(specs: list[str]) -> list[tuple[int, int]]:
-    """`SEED:COUNT` pairs: the selections of earlier runs, to leave out."""
+def _exclusions(specs: list[str]) -> list[tuple[int, int, bool]]:
+    """`SEED:COUNT` pairs: the selections of earlier runs, to leave out. `+SEED:COUNT` is a
+    selection that was itself made leaving out the pairs before it, as a held-out run's
+    was, so it is worked out again the same way."""
     out = []
     for spec in specs:
-        seed, _, count = spec.partition(":")
+        chained = spec.startswith("+")
+        seed, _, count = spec.removeprefix("+").partition(":")
         if not (seed.isdigit() and count.isdigit()):
             raise SystemExit(f"--exclude-selection takes SEED:COUNT, not {spec!r}")
-        out.append((int(seed), int(count)))
+        out.append((int(seed), int(count), chained))
+    return out
+
+
+def _left_out(specs: list[str], chosen) -> frozenset:
+    """Everything the earlier selections chose. `chosen(count, seed, exclude)` repeats one
+    selection, leaving out `exclude`."""
+    out: frozenset = frozenset()
+    for seed, count, chained in _exclusions(specs):
+        out |= chosen(count, seed, out if chained else frozenset())
     return out
 
 
 def _select(args) -> int:
     listing = args.listing.read_text(encoding="utf-8").splitlines()
     parsed = samples.parse_listing(listing)
-    exclude: frozenset[tuple[str, str]] = frozenset()
-    for seed, count in _exclusions(args.exclude_selection):
-        exclude |= samples.chosen_names(parsed, count, seed)
+    exclude = _left_out(args.exclude_selection,
+                        lambda count, seed, left: samples.chosen_names(parsed, count, seed,
+                                                                       left))
     chosen = samples.select(parsed, args.per_ecosystem, args.seed,
                             date.fromisoformat(args.cutoff), exclude)
     document = {"seed": args.seed, "cutoff": args.cutoff, "per_ecosystem": args.per_ecosystem,
@@ -79,9 +91,10 @@ def _benign_packages(args, work: Path) -> list[dict]:
     lists = {"npm": benign.npm_popular(http_get, work), "pypi": pypi}
     out = []
     for ecosystem, names in lists.items():
-        exclude = frozenset(n for seed, count in _exclusions(args.exclude_selection)
-                            for n in benign.sample_names(names, args.benign_top, count, seed,
-                                                         ecosystem))
+        exclude = _left_out(args.exclude_selection,
+                            lambda count, seed, left, names=names, ecosystem=ecosystem:
+                            frozenset(benign.sample_names(names, args.benign_top, count, seed,
+                                                          ecosystem, left)))
         for name in benign.sample_names(names, args.benign_top, args.benign_per_ecosystem,
                                         args.seed, ecosystem, exclude):
             row = {"set": "benign", "ecosystem": ecosystem, "name": name}
@@ -290,7 +303,8 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--output", "-o", type=Path, required=True)
     s.add_argument("--paths", type=Path, help="also write the sample paths, one per line")
     s.add_argument("--exclude-selection", action="append", default=[], metavar="SEED:COUNT",
-                   help="leave out the packages this seed and count would choose")
+                   help="leave out the packages this seed and count would choose; "
+                        "+SEED:COUNT if that selection itself left out the ones before it")
 
     r = sub.add_parser("run", help="run both tools on the selected and benign packages")
     r.add_argument("--selected", type=Path, required=True)
@@ -307,7 +321,8 @@ def main(argv: list[str] | None = None) -> int:
     r.add_argument("--as-of", required=True, help="ISO date: benign releases current then")
     r.add_argument("--seed", type=int, default=2026)
     r.add_argument("--exclude-selection", action="append", default=[], metavar="SEED:COUNT",
-                   help="leave out the benign packages this seed and count would choose")
+                   help="leave out the benign packages this seed and count would choose; "
+                        "+SEED:COUNT as for select")
     r.add_argument("--workers", type=int, default=4)
     r.add_argument("--version-pairs", action="store_true",
                    help="also diff each benign release against the release before it, as "
