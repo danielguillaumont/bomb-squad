@@ -10,6 +10,8 @@ An entry point is code that runs without anyone choosing to run it. Each one in 
 | `preprepare`, `prepare`, `postprepare` | `npm install` in the repository, or as a git dependency |
 | Scripts those hooks call with `npm run`, `pnpm`, `yarn` or `bun` | as the hook |
 | `binding.gyp`, when there is no `install` or `preinstall` script | `npm install` runs `node-gyp rebuild`, which runs its `<!(…)` expansions |
+| A published npm package's `main` and `exports` files, in package mode | `require` or `import` of the package |
+| A published Python distribution's top-level packages and modules, in package mode | `import` of the package |
 | `.pth` lines that start with `import` | every Python start, once installed |
 | `sitecustomize.py`, `usercustomize.py` | every Python start, once on the path |
 | `setup.py`, in-tree build backends (`backend-path`) | building or installing from source |
@@ -38,6 +40,14 @@ An entry point is code that runs without anyone choosing to run it. Each one in 
 - A command line written out literally in a process call is analysed as shell: `os.system`, `os.popen`, `subprocess.*` (a string or a list of strings, with `sys.executable` read as `python`) and `asyncio` subprocesses in Python; `exec`, `execSync`, `spawn`, `execFile` and their sync forms, and `Bun.spawn`, in JavaScript. A command built at run time is reported only as a process start.
 - JavaScript, Python and shell that no entry point reaches is not analysed unless it is named on the command line. PowerShell is analysed wherever it is.
 - Findings in reached files have a `via` that starts with the entry point that reaches them.
+
+### Code that runs when a package is loaded
+
+In package mode, the files a package exposes are entry points too: an npm package's `main` and `exports` (`index.js` when it has neither), and a Python distribution's top-level packages (their `__init__.py`) and modules, read from its wheel when there is one. Test, docs, example and build folders and `setup.py`, `conftest.py` and `__main__.py` are left out, and at most 20 are taken. Their relative imports are followed as for any target.
+
+Only load-time code counts there: top-level code, and the functions it calls, up to four calls deep, within one file. Functions only defined, class bodies' methods, and code under `if __name__ == "__main__":` or `if (require.main === module)` do not. A callback passed to a call made on load, such as `setTimeout`, counts. Importing a network or process module is not using it, so `import requests` alone is not a finding there. A network call counts only when it is made on load through a module the file requires or imports, or through `fetch` and the other network globals. In Python it must also send or connect, by name (`get`, `post`, `request`, `urlopen`, `connect`, `send` and similar, or `smtplib.SMTP`); making a socket, a connection pool or a retry policy does not, but a sending call on what was made does, as in `s = socket.socket()` then `s.connect(…)`, or `session.post(…)` after `session = requests.Session()`. The name is followed through plain assignments and `with`, within one file. Reading credentials or the environment and evaluating text (BS-CR-001, BS-ENV-001, BS-DE-006) are common in libraries as they load, so when only loading reaches them they are reported at info. When the same entry point also sends, BS-EX-001 reports it at high.
+
+What this cannot see: a function defined in one file and called on load from another is not followed, and neither is code that runs only when the package's functions are called.
 
 ### Correlation
 

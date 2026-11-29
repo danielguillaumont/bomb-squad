@@ -93,11 +93,14 @@ def test_file_only_in_the_package_that_an_install_hook_runs(tmp_path):
 
 def test_changed_file_that_nothing_runs_is_information(tmp_path):
     registry = Registry()
-    publish(registry, {"package.json": manifest(), "index.js": "exports.x = 3;\n"})
+    # lib/extra.js is not the main module, so neither installing nor loading runs it.
+    publish(registry, {"package.json": manifest(), "index.js": "exports.x = 1;\n",
+                       "lib/extra.js": "exports.x = 3;\n"})
     github(registry, {"1.0.1": SHA_A}, {SHA_A: {"package.json": manifest(),
-                                                  "index.js": "exports.x = 2;\n"}})
+                                                  "index.js": "exports.x = 1;\n",
+                                                  "lib/extra.js": "exports.x = 2;\n"}})
     report = diff_registry("npm:demo@1.0.0..1.0.1", registry, NOW, source=True)
-    assert report.source.tag == "1.0.1" and report.source.differs == ["index.js"]
+    assert report.source.tag == "1.0.1" and report.source.differs == ["lib/extra.js"]
     [differs] = [s for s in report.signals if s.id == "differs-from-source"]
     assert differs.level is Level.INFO
 

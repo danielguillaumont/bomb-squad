@@ -25,6 +25,7 @@ from bombsquad.code.python import analyze_python
 from bombsquad.code.shell import analyze_shell
 from bombsquad.discovery import LANGUAGE_BY_SUFFIX, Discovery
 from bombsquad.inventory import NESTED_SETUP, NPM_PREPARE, discover, is_detected, surface
+from bombsquad.loading import LOAD_KINDS, counts_on_load, package_modules
 from bombsquad.model import EntryPoint, FileResult, Finding, Level, Region, ScanReport
 from bombsquad.powershell.analyze import Source, analyze_tagged
 from bombsquad.powershell.parser import ParserUnavailable
@@ -57,6 +58,15 @@ NOT_RUN_FROM_PACKAGE = ("Found in a published package, where installing it does 
                         "project or repository, so it is reported at info.")
 
 
+# Reading the environment or credentials, or evaluating text, is common in libraries as
+# they load, so on load alone these are reported at info. Sending what was read is
+# BS-EX-001 and keeps its level.
+READ_ON_LOAD = frozenset({"BS-CR-001", "BS-ENV-001", "BS-DE-006"})
+READ_ON_LOAD_NOTE = ("Found in code that runs when a program loads the package, and nothing "
+                     "that runs on install reaches it. Libraries often do this as they load, "
+                     "so on its own it is reported at info. If the same code also sends "
+                     "data, BS-EX-001 reports it.")
+
 NOT_REACHED_IN_PACKAGE = ("Found in a published package, in a PowerShell file that no entry "
                           "point runs, so installing does not run it. It is reported at info.")
 
@@ -74,7 +84,10 @@ def runs_on_install(surface: str, kind: str, trigger: str) -> bool:
 
 
 def runs_from_package(entry: EntryPoint) -> bool:
-    return runs_on_install(entry.surface, entry.kind, entry.trigger)
+    """Whether a published package runs this entry point: on install, or when a program
+    loads the package."""
+    return entry.kind in LOAD_KINDS or runs_on_install(entry.surface, entry.kind,
+                                                       entry.trigger)
 
 
 PROSE_SUFFIXES = frozenset({".md", ".markdown", ".txt", ".rst"})
@@ -94,6 +107,7 @@ class _File:
     snippets: list[Snippet] = field(default_factory=list)
     imports: list[Path] = field(default_factory=list)
     entries: list[EntryPoint] = field(default_factory=list)  # entry points that reach it
+    load_hits: list[CodeHit] = field(default_factory=list)  # network calls run on load
     named: bool = False  # named on the command line
 
 
@@ -166,12 +180,14 @@ class _Scan:
         if language == "javascript":
             js = analyze_javascript(text, item.shown)
             item.hits, item.snippets = js.hits, js.snippets
+            item.load_hits = js.load_network_calls
             item.imports = [p for p in (self.resolve_import(key, spec)
                                         for spec in js.relative_imports) if p]
             self.results[item.shown].notes.extend(js.notes)
         elif language == "python":
             py = analyze_python(text)
             item.hits, item.snippets = py.hits, py.snippets
+            item.load_hits = py.load_network_calls
             item.imports = list(dict.fromkeys(
                 p for module, level in py.imports
                 for p in self.resolve_python_import(key, module, level)))
@@ -441,17 +457,36 @@ class _Scan:
 
         for target in self.found.targets:
             self.follow(target.entry, target.path, target.language)
+        if self.package:
+            # The modules the package exposes run when a program loads it. Only their
+            # load-time code counts (see loading.py).
+            for root in self.roots:
+                for entry, path, language in package_modules(root, display_path):
+                    self.found.entry_points.append(entry)
+                    self.follow(entry, path, language)
         for entry in self.found.entry_points:
             self.result(entry.path, "manifest")
 
         # Hits found by the analyzers, in files that were read whole.
         for item in self.files.values():
             entries = tuple(item.entries)
-            via = (entries[0].describe(),) if entries and entries[0].path != item.shown else ()
+            loaded = tuple(e for e in entries if e.kind in LOAD_KINDS)
+            others = tuple(e for e in entries if e.kind not in LOAD_KINDS)
             for h in item.hits:
-                self.add(h, item.shown, entries, via, None, unit=item.shown)
+                reach = others + loaded if counts_on_load(h) else others
+                if entries and not reach:
+                    continue  # only loading reaches this file, and this does not run then
+                self.add(h, item.shown, reach, _via(reach, item.shown), None, unit=item.shown)
+            if loaded:
+                for h in item.load_hits:
+                    self.add(h, item.shown, loaded, _via(loaded, item.shown), None,
+                             unit=item.shown)
+            on_load = {(h.region.line, h.region.column) for h in item.hits if counts_on_load(h)}
             for s in item.snippets:
-                self.snippet(item.shown, s, entries, via, None, 1)
+                reach = others + loaded if (s.region.line, s.region.column) in on_load else others
+                if entries and not reach:
+                    continue
+                self.snippet(item.shown, s, reach, _via(reach, item.shown), None, 1)
         for shown, hit, entry in self.found.hits:
             self.add(hit, shown, (entry,) if entry else (), (), None, unit=shown)
         for shown, s, entry in self.found.snippets:
@@ -507,8 +542,12 @@ class _Scan:
         if self.package:
             for t in self.tagged:
                 if t.entries:
-                    if not any(runs_from_package(e) for e in t.entries):
+                    running = [e for e in t.entries if runs_from_package(e)]
+                    if not running:
                         _not_run(t.finding)
+                    elif t.finding.rule.id in READ_ON_LOAD and all(
+                            e.kind in LOAD_KINDS for e in running):
+                        _not_run(t.finding, READ_ON_LOAD_NOTE)
                 else:
                     self.unreached_in_package(t.finding)
         findings = _dedupe([t.finding for t in self.tagged]) + self.correlate()
@@ -524,6 +563,10 @@ class _Scan:
         return ScanReport(__version__, ordered, findings,
                           {"name": "PowerShell", **parser_info} if parser_info else None,
                           self.found.entry_points, self.files_read)
+
+
+def _via(entries: tuple[EntryPoint, ...], shown: str) -> tuple[str, ...]:
+    return (entries[0].describe(),) if entries and entries[0].path != shown else ()
 
 
 def _restore(text: str, expressions: dict[str, str]) -> str:

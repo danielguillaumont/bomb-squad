@@ -53,6 +53,11 @@ STRING_METHODS = frozenset({"replace", "replaceAll", "concat", "toLowerCase",
                             "toUpperCase", "trim"})
 GLOBAL_OBJECTS = frozenset({"global", "globalThis", "window", "self", "this"})
 IDENTIFIER = re.compile(r"[A-Za-z_$][\w$]*")
+FUNCTIONS = frozenset({"function_declaration", "function_expression", "function",
+                       "arrow_function", "method_definition", "generator_function",
+                       "generator_function_declaration"})
+MAIN_GUARD = ("main",)  # stands for code under `if (require.main === module)`
+LOAD_DEPTH = 4
 FOLD_DEPTH = 8
 FOLD_CHARS = 4096
 EVAL_DEPTH = 3  # code passed to eval as a fixed string is analysed this many levels deep
@@ -122,6 +127,10 @@ class JsResult:
     notes: list[str] = field(default_factory=list)
     # Command lines passed to child_process as literals, for the shell analyzer.
     snippets: list[Snippet] = field(default_factory=list)
+    # BS-NET-003 at each call of a network module's function that runs when the file is
+    # loaded. `hits` reports network access where the module is required instead, which
+    # says nothing about when it is used.
+    load_network_calls: list[CodeHit] = field(default_factory=list)
 
 
 class _Analysis:
@@ -146,6 +155,8 @@ class _Analysis:
         # Calls that serialise or send, with the variables in their arguments, checked
         # against env_holders once every variable is known.
         self.sink_calls: list[tuple[object, str, set[str]]] = []
+        self.placed: list[tuple[CodeHit, object]] = []  # each hit and the function it is in
+        self.network_calls: list[tuple[CodeHit, object]] = []
 
     def region(self, node):
         return self.positions.region_utf8(node.start_point[0] + 1, node.start_point[1],
@@ -156,8 +167,9 @@ class _Analysis:
         if key in self.seen:
             return
         self.seen.add(key)
-        self.result.hits.append(CodeHit(rule_id, self.region(node),
-                                        clip(evidence or _text(node)), list(via)))
+        found = CodeHit(rule_id, self.region(node), clip(evidence or _text(node)), list(via))
+        self.result.hits.append(found)
+        self.placed.append((found, _enclosing(node)))
 
     # Modules -----------------------------------------------------------------------------
 
@@ -426,6 +438,16 @@ class _Analysis:
         raw = self.fold(first)
         return _module_name(raw) if raw and not raw.startswith(".") else None
 
+    def from_module(self, node) -> bool:
+        """Whether a callee is reached through a required or imported module, not a local
+        function that happens to share a module's name, such as a minified `ws`."""
+        head = self.dotted(node).partition(".")[0]
+        if head in self.aliases:
+            return True
+        if node.type in ("member_expression", "subscript_expression"):
+            return self.required_module(node.child_by_field_name("object")) is not None
+        return False
+
     def resolve(self, node) -> str:
         """Dotted name of a callee, with local aliases replaced by their module."""
         text = self.dotted(node)
@@ -469,6 +491,10 @@ class _Analysis:
                 self.fold(first) in SPAWN_BINDINGS):
             self.hit("BS-PRC-001", node, [f"loads Node's internal {self.fold(first)} binding"])
             return
+        if name.split(".")[0] in NETWORK_MODULES and self.from_module(function):
+            self.network_calls.append((CodeHit("BS-NET-003", self.region(node),
+                                               clip(_text(node)), [f"calls {name}"]),
+                                       _enclosing(node)))
         if name in NETWORK_GLOBALS or name == "navigator.sendBeacon":
             self.hit("BS-NET-003", node, [f"calls {name}"])
         elif name.split(".")[0] in PROCESS_MODULES or name in ("Bun.spawn", "Bun.spawnSync"):
@@ -650,8 +676,87 @@ class _Analysis:
             if held:
                 self.hit("BS-ENV-001", call,
                          [f"{held[0]} holds process.env, and is {self.sink(name)}"])
+        self.mark_load_time(nodes)
         self.result.hits.extend(packed_code(self.text, self.positions))
         return self.result
+
+    def mark_load_time(self, nodes) -> None:
+        """Which hits are in code that runs when the file is loaded: top-level code, a
+        function called right away (`(function () {...})()`), and functions that code calls
+        or passes to a call (`setTimeout(f)`, `new Promise(r => ...)`), a few levels deep.
+        Code under `if (require.main === module)` runs only when the file is the program."""
+        named: dict[str, list] = {}
+        functions = []
+        for node in nodes:
+            if node.type in FUNCTIONS:
+                functions.append(node)
+                name = node.child_by_field_name("name")
+                if name is None and node.parent is not None and (
+                        node.parent.type == "variable_declarator"):
+                    name = node.parent.child_by_field_name("name")
+                if name is not None:
+                    named.setdefault(_text(name), []).append(_key(node))
+        calls = [n for n in nodes if n.type in ("call_expression", "new_expression")]
+        running: set = set()
+        for _ in range(LOAD_DEPTH):
+            added = False
+            for call in calls:
+                where = _enclosing(call)
+                if not (where is None or (where is not MAIN_GUARD and where in running)):
+                    continue
+                callee = call.child_by_field_name(
+                    "function" if call.type == "call_expression" else "constructor")
+                while callee is not None and callee.type == "parenthesized_expression" and (
+                        callee.named_children):
+                    callee = callee.named_children[0]
+                args = call.child_by_field_name("arguments")
+                values = [callee, *(args.named_children if args is not None else [])]
+                for value in values:
+                    if value is None:
+                        continue
+                    if value.type in FUNCTIONS:
+                        found = [_key(value)]
+                    elif value.type == "identifier":
+                        found = named.get(_text(value), [])
+                    elif value.type == "member_expression" and callee is value:
+                        prop = value.child_by_field_name("property")
+                        found = named.get(_text(prop), []) if prop is not None else []
+                    else:
+                        found = []
+                    for key in found:
+                        if key not in running:
+                            running.add(key)
+                            added = True
+            if not added:
+                break
+        for found, where in [*self.placed, *self.network_calls]:
+            found.load_time = where is None or (where is not MAIN_GUARD and where in running)
+        self.result.load_network_calls = [
+            found for found, _ in self.network_calls if found.load_time]
+
+
+def _key(node) -> tuple:
+    return (node.start_byte, node.end_byte, node.type)
+
+
+def _enclosing(node):
+    """The function a node is in, as a key; MAIN_GUARD under `if (require.main ===
+    module)`; None at top level."""
+    current = node.parent
+    child = node
+    while current is not None:
+        if current.type in FUNCTIONS:
+            return _key(current)
+        if current.type == "if_statement" and child == current.child_by_field_name(
+                "consequence"):
+            condition = re.sub(r"[\s()]", "", _text(current.child_by_field_name("condition")
+                                                    or current))
+            if condition in ("require.main===module", "module===require.main",
+                             "require.main==module", "module==require.main"):
+                return MAIN_GUARD
+        child = current
+        current = current.parent
+    return None
 
 
 def _without_globals(name: str) -> str:
