@@ -92,6 +92,7 @@ def runs_from_package(entry: EntryPoint) -> bool:
 
 PROSE_SUFFIXES = frozenset({".md", ".markdown", ".txt", ".rst"})
 SECRET_RULES = frozenset({"BS-CR-001", "BS-ENV-001", "BS-AG-003"})
+IDENTITY_RULES = frozenset({"BS-RC-002"})
 NETWORK_RULES = frozenset({"BS-NET-001", "BS-NET-002", "BS-NET-003", "BS-AG-004"})
 
 
@@ -367,7 +368,8 @@ class _Scan:
 
     def correlate(self) -> list[Finding]:
         """One BS-EX-001 per entry point (or unreached file) that reads secrets and has
-        network access somewhere in the code it runs.
+        network access somewhere in the code it runs, and one BS-RC-001 for one that reads
+        who and where it runs (BS-RC-002) and has network access.
 
         GitHub Actions entry points are left out: workflows and actions use tokens and the
         network by design, and the official toolkit reads the OIDC token variables. There,
@@ -387,33 +389,37 @@ class _Scan:
                 units.setdefault(t.unit, []).append(t.finding)
                 anchors.setdefault(t.unit, None)
         out: list[Finding] = []
-        rule = ALL_RULES["BS-EX-001"]
         for key, findings in units.items():
-            secrets = [f for f in findings if f.rule.id in SECRET_RULES]
             network = [f for f in findings if f.rule.id in NETWORK_RULES]
-            if not secrets or not network:
-                continue
-            entry = anchors[key]
-            secret, net = secrets[0], network[0]
-            via = [f"collects: {secret.rule.title.lower()} at {secret.path}:"
-                   f"{secret.region.line} ({clip(secret.evidence)[:120]})",
-                   f"network: {net.rule.title.lower()} at {net.path}:{net.region.line} "
-                   f"({clip(net.evidence)[:120]})"]
-            if entry is not None:
-                finding = Finding(rule, entry.path, entry.region, clip(entry.runs), rule.level,
-                                  [entry.describe(), *via])
-                if self.package and not runs_from_package(entry):
-                    _not_run(finding)
-                out.append(finding)
-            else:
-                finding = Finding(rule, secret.path, secret.region, secret.evidence,
-                                  rule.level, via, ["No entry point was found that runs this "
-                                                    "file; it was scanned because it was "
-                                                    "named or is PowerShell."])
-                if self.package:
-                    self.unreached_in_package(finding)
-                out.append(finding)
+            for rule_id, collected in (("BS-EX-001", SECRET_RULES),
+                                       ("BS-RC-001", IDENTITY_RULES)):
+                secrets = [f for f in findings if f.rule.id in collected]
+                if not secrets or not network or any(f.rule.id == rule_id for f in findings):
+                    continue
+                out.append(self.correlated(ALL_RULES[rule_id], anchors[key], secrets[0],
+                                           network[0]))
         return out
+
+    def correlated(self, rule, entry: EntryPoint | None, collected: Finding,
+                   net: Finding) -> Finding:
+        """A finding at the entry point for what its code collects and can send."""
+        via = [f"collects: {collected.rule.title.lower()} at {collected.path}:"
+               f"{collected.region.line} ({clip(collected.evidence)[:120]})",
+               f"network: {net.rule.title.lower()} at {net.path}:{net.region.line} "
+               f"({clip(net.evidence)[:120]})"]
+        if entry is not None:
+            finding = Finding(rule, entry.path, entry.region, clip(entry.runs), rule.level,
+                              [entry.describe(), *via])
+            if self.package and not runs_from_package(entry):
+                _not_run(finding)
+            return finding
+        finding = Finding(rule, collected.path, collected.region, collected.evidence,
+                          rule.level, via, ["No entry point was found that runs this file; "
+                                            "it was scanned because it was named or is "
+                                            "PowerShell."])
+        if self.package:
+            self.unreached_in_package(finding)
+        return finding
 
     def unreached_in_package(self, finding: Finding) -> None:
         """In a published package, a finding no entry point reaches keeps its level only

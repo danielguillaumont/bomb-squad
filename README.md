@@ -51,7 +51,7 @@ demo-package/package.json
 - network access, and downloads piped into a shell;
 - credential files and token variables (`~/.npmrc`, `~/.aws/credentials`, `GITHUB_TOKEN`), and code that collects the whole environment;
 - both of those reachable from one entry point, reported once at the entry point as **BS-EX-001**;
-- shell code that gives a network tool who and where it runs (`curl …/$(whoami)/$(hostname)`, `hostname | xargs nslookup`), as **BS-RC-001**;
+- code that sends who and where it runs: shell that gives a network tool `$(whoami)` or `$(hostname)`, or JavaScript or Python that reads `os.hostname()` or `getpass.getuser()` and reaches the network, as **BS-RC-001**;
 - text evaluated as code, and decoded data that is then run;
 - packed or obfuscated code, and other programs started.
 
