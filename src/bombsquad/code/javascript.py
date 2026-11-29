@@ -438,6 +438,16 @@ class _Analysis:
         raw = self.fold(first)
         return _module_name(raw) if raw and not raw.startswith(".") else None
 
+    def from_module(self, node) -> bool:
+        """Whether a callee is reached through a required or imported module, not a local
+        function that happens to share a module's name, such as a minified `ws`."""
+        head = self.dotted(node).partition(".")[0]
+        if head in self.aliases:
+            return True
+        if node.type in ("member_expression", "subscript_expression"):
+            return self.required_module(node.child_by_field_name("object")) is not None
+        return False
+
     def resolve(self, node) -> str:
         """Dotted name of a callee, with local aliases replaced by their module."""
         text = self.dotted(node)
@@ -481,7 +491,7 @@ class _Analysis:
                 self.fold(first) in SPAWN_BINDINGS):
             self.hit("BS-PRC-001", node, [f"loads Node's internal {self.fold(first)} binding"])
             return
-        if name.split(".")[0] in NETWORK_MODULES:
+        if name.split(".")[0] in NETWORK_MODULES and self.from_module(function):
             self.network_calls.append((CodeHit("BS-NET-003", self.region(node),
                                                clip(_text(node)), [f"calls {name}"]),
                                        _enclosing(node)))

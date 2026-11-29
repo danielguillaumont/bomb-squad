@@ -39,6 +39,14 @@ NOT_NETWORK = frozenset({"socket.gethostname", "socket.inet_aton", "socket.inet_
                          "socket.htons", "socket.ntohs", "socket.htonl", "socket.ntohl",
                          "ssl.create_default_context", "socket.setdefaulttimeout",
                          "socket.getdefaulttimeout"})
+# The last part of a network module's function that sends or connects, and the classes
+# that connect when made.
+SENDING_CALLS = frozenset({"get", "post", "put", "patch", "delete", "head", "options",
+                           "request", "urlopen", "urlretrieve", "connect", "create_connection",
+                           "send", "sendall", "sendto", "sendmail", "send_message", "stream",
+                           "getaddrinfo", "gethostbyname", "gethostbyname_ex"})
+CONNECTING_CLASSES = frozenset({"smtplib.SMTP", "smtplib.SMTP_SSL", "ftplib.FTP",
+                                "ftplib.FTP_TLS", "telnetlib.Telnet"})
 MAIN_GUARD = ast.Pass()  # stands for code under `if __name__ == "__main__":`
 LOAD_DEPTH = 4
 ENV_SERIALIZERS = frozenset({"json.dumps", "str", "repr", "print", "pprint.pprint",
@@ -283,8 +291,11 @@ class _Analysis(ast.NodeVisitor):
         return False
 
     def sends(self, name: str) -> bool:
-        """A call that sends data over the network: a function of a network module."""
-        return any(name.startswith(candidate + ".") for candidate in NETWORK_MODULES)
+        """A call that sends data over the network or connects: a network module's function
+        named for a request or a connection. Making a socket, a pool or a retry policy does
+        not send anything."""
+        return any(name.startswith(candidate + ".") for candidate in NETWORK_MODULES) and (
+            name.rsplit(".", 1)[-1] in SENDING_CALLS or name in CONNECTING_CLASSES)
 
     # Imports -----------------------------------------------------------------------------
 

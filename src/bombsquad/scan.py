@@ -58,6 +58,15 @@ NOT_RUN_FROM_PACKAGE = ("Found in a published package, where installing it does 
                         "project or repository, so it is reported at info.")
 
 
+# Reading the environment or credentials, or evaluating text, is common in libraries as
+# they load, so on load alone these are reported at info. Sending what was read is
+# BS-EX-001 and keeps its level.
+READ_ON_LOAD = frozenset({"BS-CR-001", "BS-ENV-001", "BS-DE-006"})
+READ_ON_LOAD_NOTE = ("Found in code that runs when a program loads the package, and nothing "
+                     "that runs on install reaches it. Libraries often do this as they load, "
+                     "so on its own it is reported at info. If the same code also sends "
+                     "data, BS-EX-001 reports it.")
+
 NOT_REACHED_IN_PACKAGE = ("Found in a published package, in a PowerShell file that no entry "
                           "point runs, so installing does not run it. It is reported at info.")
 
@@ -533,8 +542,12 @@ class _Scan:
         if self.package:
             for t in self.tagged:
                 if t.entries:
-                    if not any(runs_from_package(e) for e in t.entries):
+                    running = [e for e in t.entries if runs_from_package(e)]
+                    if not running:
                         _not_run(t.finding)
+                    elif t.finding.rule.id in READ_ON_LOAD and all(
+                            e.kind in LOAD_KINDS for e in running):
+                        _not_run(t.finding, READ_ON_LOAD_NOTE)
                 else:
                     self.unreached_in_package(t.finding)
         findings = _dedupe([t.finding for t in self.tagged]) + self.correlate()
