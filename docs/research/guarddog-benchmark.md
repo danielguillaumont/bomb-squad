@@ -4,6 +4,7 @@ Every figure here comes from one of four benchmark runs, all on the same dataset
 - **Updates and benign detonation:** run [46090723283](https://github.com/danielguillaumont/bomb-squad/actions/runs/46090723283) measured [updates and detonation](#updates-and-detonation-of-the-benign-packages) on the benign packages.
 - **Malicious detonation:** run [46112205761](https://github.com/danielguillaumont/bomb-squad/actions/runs/46112205761) [detonated the malicious samples](#detonation-of-the-malicious-samples) too.
 
+- **Second held-out sample:** run [46211970976](https://github.com/danielguillaumont/bomb-squad/actions/runs/46211970976), on `main` at `d494f63` (2026-11-29), with seed 2028 and the rules after the changes below. Its packages share none with the development or first held-out runs. The README's figures are from it. See [Second held-out sample](#second-held-out-sample).
 - **Held-out sample:** GitHub Actions run [46075004726](https://github.com/danielguillaumont/bomb-squad/actions/runs/46075004726), Bomb Squad 2.0.1 at commit `4562013`. Its 400 malicious and 400 benign packages share none with the development runs. Its protocol was [fixed before it ran](../methodology.md#how-the-benchmark-works). [Its results](#held-out-sample) are the less in-sample measure.
 - **Development sample:** run [46066816294](https://github.com/danielguillaumont/bomb-squad/actions/runs/46066816294), at commit `63c1026`, on the same 400 and 400 packages as the [development runs](#development-runs) whose rule counts shaped the rules. [Its results](#development-sample) are in-sample.
 
@@ -69,6 +70,39 @@ Both tools score higher on npm here than in the development sample (Bomb Squad 5
   - **ansible-core** (PyPI), BS-EX-001: Bomb Squad took `ansible/modules/setup.py`, Ansible's fact-gathering module, for a build script. Neither pip nor `python setup.py` runs it, so this is a fault in Bomb Squad, not only a noisy rule.
 
   These were found after the held-out run. The ansible-core fault was fixed afterwards: in a package, a `setup.py` below the project root is now reported at info. The figures above are from before the fix, and the fix makes this sample in-sample for it, so a later measure needs a new sample.
+
+## Second held-out sample
+
+Run [46211970976](https://github.com/danielguillaumont/bomb-squad/actions/runs/46211970976) (started 2026-11-29T01:37:04Z) ran on `main` at `d494f63`, after pull requests 60 to 66, with seed 2028, leaving out `2026:200,2026:5,+2027:200`: the packages of the development runs and of the first held-out run, malicious and benign. Its protocol was recorded in [pull request 66](https://github.com/danielguillaumont/bomb-squad/pull/66) before it was dispatched. The pins are as in [Runs](#runs), with version pairs on and no detonation. One benign PyPI release could not be prepared and is left out.
+
+| Ecosystem | Detector | Recall | False positives | Per 1,000 benign |
+|---|---|---|---|---|
+| npm | Bomb Squad, a high finding | 29.0% (58/200) | 0.5% (1/200) | 5.0 |
+| npm | Bomb Squad, a review or high finding | 36.0% (72/200) | 1.0% (2/200) | 10.0 |
+| npm | GuardDog, high risk | 58.5% (117/200) | 0.0% (0/200) | 0.0 |
+| npm | GuardDog, suspicious or high risk | 64.5% (129/200) | 1.0% (2/200) | 10.0 |
+| npm | GuardDog, any rule (its exit code) | 83.5% (167/200) | 31.5% (63/200) | 315.0 |
+| PyPI | Bomb Squad, a high finding | 63.0% (126/200) | 4.0% (8/199) | 40.2 |
+| PyPI | Bomb Squad, a review or high finding | 70.5% (141/200) | 9.5% (19/199) | 95.5 |
+| PyPI | GuardDog, high risk | 83.0% (166/200) | 9.5% (19/199) | 95.5 |
+| PyPI | GuardDog, suspicious or high risk | 83.5% (167/200) | 15.1% (30/199) | 150.8 |
+| PyPI | GuardDog, any rule (its exit code) | 97.5% (195/200) | 84.4% (168/199) | 844.2 |
+
+- **GuardDog finds more** at every pair of thresholds. At high, Bomb Squad flags fewer popular PyPI releases: 4.0% (8/199) against 9.5% (19/199). The two samples differ, so this run does not show how much the rule changes since the first held-out run added: on npm both tools score lower here than there.
+- **Restricted to packages with an entry point Bomb Squad found:** npm 48.3% (72/149) at review or high against GuardDog's 61.7% (92/149) at suspicious or high risk; PyPI 75.8% (141/186) against 85.5% (159/186). Where it found none (51 npm and 14 PyPI samples), Bomb Squad flags nothing, and GuardDog labels 37 and 8.
+- **The tools miss different packages.** At review or high against suspicious or high risk: npm, both 59, Bomb Squad only 13, GuardDog only 70, neither 58, so either tool finds 71.0% (142/200) with false positives in 1.5% (3/200). PyPI: both 125, Bomb Squad only 16, GuardDog only 42, neither 17, so 91.5% (183/200), with false positives in 20.6% (41/199).
+- **The same PyPI pattern recurs.** 66 PyPI samples have the findings of the recurring pattern above (BS-DE-001, BS-EN-001, BS-NET-001 and BS-PRC-001), all dated February and March 2023. Both tools flag all 66 at their highest level. On the other 134, Bomb Squad finds 44.8% (60/134) at high and 56.0% (75/134) at review or high; GuardDog 74.6% (100/134) at high risk and 75.4% (101/134) at suspicious or high risk.
+- **npm:** 91 of the 200 malicious npm samples have no Bomb Squad finding at all, and 35 only BS-PRC-001 at info.
+- **OpenSSF:** on the samples an OpenSSF report confirms, Bomb Squad finds 37.2% (68/183) of npm and 75.9% (129/170) of PyPI at review or high; GuardDog 66.1% (121/183) and 87.1% (148/170).
+- **Updates:** diffing each benign release against the one before it, a new review or high finding is a false alarm in 0.5% (1/196) of npm and 1.5% (3/198) of PyPI updates, and a new high finding in none.
+- **False positives at high, checked by hand.** Nine, none of which hides code:
+  - BS-UC-001, invisible or direction-changing characters, in spacy, pypdf and bandit; BS-OB-001, code after whitespace padding, in ty, ast-serialize and sympy. These rules were not changed since the first held-out run.
+  - **tsx** (npm), BS-EX-001 and BS-RC-001 at its main module: its bundled files hold an IPC client and server that connect over a local socket. Bomb Squad took the connection code in those bundled files as running on load. A fault of the new load-time analysis.
+  - **modal** (PyPI), BS-EX-001 and BS-RC-001 on import: `socket.getaddrinfo` of an internal host name and `socket.gethostname()` in its cluster set-up, and a credential name in a docstring. The correlation does not show that what is read is sent.
+  - **configargparse** (PyPI), BS-RC-001 in `setup.py`: it imports `socket` and calls `socket.gethostname()`. Importing a network module counts as network access for install-time code, so the correlation fires on a build script that sends nothing.
+
+  Three of the nine come from the rules added after the first held-out run, BS-RC-001 and load-time analysis. They are left as they are while these figures are reported as held-out.
+- **No after-cutoff measure:** the dataset commit predates the cutoff, so every figure here is retrospective.
 
 ## Development sample
 

@@ -4,7 +4,7 @@
 
 Bomb Squad reviews third-party code before it runs. Version 2 is being built step by step ([roadmap](docs/roadmap.md)).
 
-It first lists the **entry points**: code that runs without anyone choosing to run it. Today that covers npm install hooks; Python's `.pth` files, `setup.py`, in-tree build backends, `sitecustomize` and `conftest.py`; GitHub Actions workflows and actions; VS Code tasks that run when a folder opens; dev container lifecycle commands; husky, lefthook and pre-commit hooks; and AI coding agents' instruction files, hooks, MCP servers and settings. It then reads the code each entry point reaches and reports what that code could do, with the exact source, how it was reached, and what the analysis could not see. **It never runs anything it scans.**
+It first lists the **entry points**: code that runs without anyone choosing to run it. Today that covers npm install hooks; in a published package, the modules a program loads; Python's `.pth` files, `setup.py`, in-tree build backends, `sitecustomize` and `conftest.py`; GitHub Actions workflows and actions; VS Code tasks that run when a folder opens; dev container lifecycle commands; husky, lefthook and pre-commit hooks; and AI coding agents' instruction files, hooks, MCP servers and settings. It then reads the code each entry point reaches and reports what that code could do, with the exact source, how it was reached, and what the analysis could not see. **It never runs anything it scans.**
 
 ```text
 $ bombsquad scan demo-package
@@ -70,16 +70,18 @@ Every finding carries its source location, the evidence, how it was reached and 
 
 ## How accurate it is
 
-Measured against GuardDog 3.2.0 on the same packages, in a held-out run on 2026-11-27 whose protocol was fixed before it ran. The packages were 200 npm and 200 PyPI samples from the DataDog malicious-software-packages-dataset at commit `72c723be5470` (2026-11-05), and 200 npm and 197 PyPI releases of popular packages. None of them was used while the rules were tuned. Bomb Squad's figures are at a review or high finding; GuardDog's are at its `suspicious` or `high_risk` label.
+Measured against GuardDog 3.2.0 on the same packages, in a held-out run on 2026-11-29 ([run 46211970976](https://github.com/danielguillaumont/bomb-squad/actions/runs/46211970976), `main` at `d494f63`) whose protocol was fixed before it ran. The packages were 200 npm and 200 PyPI samples from the DataDog malicious-software-packages-dataset at commit `72c723be5470` (2026-11-05), and 200 npm and 199 PyPI releases of popular packages. None of them was in the earlier development or held-out samples, and no rule was changed after seeing them.
 
 | | Malicious found, Bomb Squad | Malicious found, GuardDog | Popular releases flagged, Bomb Squad | Popular releases flagged, GuardDog |
 |---|---|---|---|---|
-| npm | 53.0% (106/200) | 70.0% (140/200) | 3.0% (6/200) | 0.5% (1/200) |
-| PyPI | 71.5% (143/200) | 88.5% (177/200) | 8.6% (17/197) | 14.7% (29/197) |
+| npm, review or high (GuardDog: suspicious or high risk) | 36.0% (72/200) | 64.5% (129/200) | 1.0% (2/200) | 1.0% (2/200) |
+| npm, high (GuardDog: high risk) | 29.0% (58/200) | 58.5% (117/200) | 0.5% (1/200) | 0.0% (0/200) |
+| PyPI, review or high (GuardDog: suspicious or high risk) | 70.5% (141/200) | 83.5% (167/200) | 9.5% (19/199) | 15.1% (30/199) |
+| PyPI, high (GuardDog: high risk) | 63.0% (126/200) | 83.0% (166/200) | 4.0% (8/199) | 9.5% (19/199) |
 
-GuardDog finds more. Bomb Squad looks only at what runs on install and the code it reaches. It flags none of the 73 npm and 15 PyPI samples where it found no install-time entry point, such as payloads that run on import or require. On npm samples with an install-time entry point, it finds 84.8% (106/125) to GuardDog's 80.8% (101/125). 76 of the PyPI samples share one pattern that both tools catch. Without them, the PyPI figures are 54.0% (67/124) for Bomb Squad and 81.5% (101/124) for GuardDog.
+GuardDog finds more. Bomb Squad reports what runs on install or when the package is loaded, and the code that reaches. It flags none of the 51 npm and 14 PyPI samples where it found no entry point; GuardDog labels 37 and 8 of them. The tools also miss different packages: either one finds 71.0% (142/200) on npm and 91.5% (183/200) on PyPI. 66 of the PyPI samples share one pattern from early 2023 that both tools catch at their highest level. Without them, Bomb Squad finds 56.0% (75/134) at review or high, and GuardDog 75.4% (101/134).
 
-The sample is held out by package, not by campaign: the same PyPI pattern was in the development sample, which shaped the rules. The dataset was mostly found by GuardDog, and there is no after-cutoff measure yet. The [write-up](docs/research/guarddog-benchmark.md) has the full tables for both samples, where Bomb Squad loses, its false positives checked by hand, and the pins.
+The sample is held out by package, not by campaign: the same PyPI pattern was in the development sample, which shaped the rules. The dataset was mostly found by GuardDog, and there is no after-cutoff measure yet. A first held-out run on 2026-11-27, with older rules and another sample, is in the [write-up](docs/research/guarddog-benchmark.md) with the full tables, where Bomb Squad loses, its false positives checked by hand, and the pins.
 
 ## Use it
 
