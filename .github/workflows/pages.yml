@@ -1,7 +1,7 @@
 name: Site
 
-# Publishes site/, a static explainer page, to GitHub Pages. It holds only HTML and CSS
-# from this repository: no scan output and no samples.
+# Publishes site/, a static explainer page, to GitHub Pages. It holds only HTML, CSS, a small
+# script and self-hosted OFL fonts from this repository: no scan output and no samples.
 on:
   push:
     branches: [main]
