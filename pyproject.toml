@@ -35,7 +35,7 @@ build-backend = "uv_build"
 [dependency-groups]
 dev = [
     "pytest>=8.4",
-    "ruff>=0.14",
+    "ruff>=0.17.7",
 ]
 
 [tool.ruff]
